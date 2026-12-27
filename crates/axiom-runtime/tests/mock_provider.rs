@@ -42,9 +42,8 @@ async fn text_script_streams_split_deltas_and_completes() {
         .unwrap();
 
     let mut deltas = Vec::new();
-    let mut terminal = None;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
+    let terminal = loop {
         assert!(
             deadline.saturating_duration_since(tokio::time::Instant::now()) > Duration::ZERO,
             "timeout waiting for turn completion"
@@ -54,16 +53,13 @@ async fn text_script_streams_split_deltas_and_completes() {
             .await;
         match &event.kind {
             EventKind::TextDelta(d) => deltas.push(d.delta.clone()),
-            EventKind::TurnCompleted(data) => {
-                terminal = Some(data.clone());
-                break;
-            }
+            EventKind::TurnCompleted(data) => break Some(data.clone()),
             EventKind::TurnFailed(_) | EventKind::TurnCancelled(_) => {
                 panic!("unexpected terminal event")
             }
             _ => {}
         }
-    }
+    };
     let data = terminal.expect("turn completed");
     assert_eq!(deltas.len(), 3, "expected exactly 3 text deltas");
     assert_eq!(deltas.concat(), "one two three");
@@ -120,25 +116,23 @@ async fn tool_script_round_trips_rust_tool_then_completes() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut saw_tool_completed = false;
-    let mut final_text = None;
-    loop {
+    let final_text = loop {
         assert!(
             deadline.duration_since(tokio::time::Instant::now()) > Duration::ZERO,
             "timeout waiting for turn completion"
         );
-        let event = pump.next(deadline.saturating_duration_since(tokio::time::Instant::now())).await;
+        let event = pump
+            .next(deadline.saturating_duration_since(tokio::time::Instant::now()))
+            .await;
         match &event.kind {
             EventKind::ToolCompleted(_) => saw_tool_completed = true,
-            EventKind::TurnCompleted(data) => {
-                final_text = Some(data.final_message.text());
-                break;
-            }
+            EventKind::TurnCompleted(data) => break Some(data.final_message.text()),
             EventKind::TurnFailed(_) | EventKind::TurnCancelled(_) => {
                 panic!("unexpected terminal event")
             }
             _ => {}
         }
-    }
+    };
     assert!(saw_tool_completed, "tool phase did not complete");
     assert_eq!(final_text.unwrap(), "done");
     // Committed history ends with the tool result and the final assistant text.
@@ -147,7 +141,10 @@ async fn tool_script_round_trips_rust_tool_then_completes() {
         .iter()
         .find(|m| matches!(m.role, axiom_core::Role::Tool))
         .expect("tool result message committed");
-    assert!(tool_msg.text().contains("AxIom"), "tool result text committed");
+    assert!(
+        tool_msg.text().contains("AxIom"),
+        "tool result text committed"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -188,8 +185,7 @@ async fn fail_script_propagates_status_and_retry_events() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut retries = 0usize;
-    let mut failed = None;
-    loop {
+    let failed = loop {
         assert!(
             deadline.saturating_duration_since(tokio::time::Instant::now()) > Duration::ZERO,
             "timeout waiting for turn.failed"
@@ -199,16 +195,13 @@ async fn fail_script_propagates_status_and_retry_events() {
             .await;
         match &event.kind {
             EventKind::ProviderRetry(_) => retries += 1,
-            EventKind::TurnFailed(data) => {
-                failed = Some(data.error.clone());
-                break;
-            }
+            EventKind::TurnFailed(data) => break Some(data.error.clone()),
             EventKind::TurnCompleted(_) | EventKind::TurnCancelled(_) => {
                 panic!("unexpected terminal event")
             }
             _ => {}
         }
-    }
+    };
     let error = failed.expect("turn failed");
     assert_eq!(retries, 3, "expected exactly 3 provider.retry events");
     assert_eq!(error.code.as_str(), "provider_error");

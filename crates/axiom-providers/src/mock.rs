@@ -21,9 +21,9 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
+use axiom_core::Provider;
 use axiom_core::error::ProviderError;
 use axiom_core::model::{ChunkStream, FinishReason, StreamChunk, Usage};
-use axiom_core::Provider;
 
 /// One scripted response per provider request; scripts are consumed in order.
 #[derive(Debug, Clone)]
@@ -92,7 +92,10 @@ impl Provider for MockProvider {
         let script = self.next_script();
         match script {
             MockScript::Fail(error) => Err(error),
-            MockScript::ToolCall { tool, arguments_json } => {
+            MockScript::ToolCall {
+                tool,
+                arguments_json,
+            } => {
                 let stream = async_stream::stream! {
                     yield Ok(StreamChunk::ToolCallDelta {
                         index: 0,
@@ -105,7 +108,11 @@ impl Provider for MockProvider {
                 };
                 Ok(Box::pin(stream))
             }
-            MockScript::Text { reply, split, delay_ms } => {
+            MockScript::Text {
+                reply,
+                split,
+                delay_ms,
+            } => {
                 // Split the reply into `split` non-empty chunks; byte-rounded
                 // boundaries are fine for a mock.
                 let parts = split_chunks(&reply, split);
