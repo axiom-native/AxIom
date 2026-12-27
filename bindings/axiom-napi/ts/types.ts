@@ -59,7 +59,10 @@ export interface ActionContext extends ToolContext {
   signal: AbortSignal;
 }
 export interface ToolOutputSuccess { is_error: false; result: any; }
-export interface ToolOutputFailure { is_error: true; error: { code: string; message: string }; }
+export interface ToolOutputFailure {
+  is_error: true;
+  error: { code: string; message: string; status?: number; network?: boolean; retry_after_ms?: number };
+}
 export type ToolOutput = ToolOutputSuccess | ToolOutputFailure;
 export type StreamChunk = JsonObject;
 export interface ProviderError {

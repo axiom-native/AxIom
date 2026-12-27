@@ -114,6 +114,36 @@ Implementation: [`crates/axiom-providers/src/anthropic.rs`](../crates/axiom-prov
   `provider_error` unless `preserve_thinking = true`. `AnthropicBlocks` is internal and cannot be
   emitted over a bridge.
 
+## Dev mock provider
+
+`axiom_providers::MockProvider` is a scripted, offline provider for host-integration smoke tests and
+binding tests: it performs no I/O and only ever emits its scripted content, so it cannot leak host
+data. It is not part of the config schema — the frozen `kind` enum (`openai-compatible` /
+`anthropic`) is closed, and the mock is registered through the native provider path instead:
+
+```rust
+use axiom_providers::{MockProvider, MockScript};
+
+let mock = MockProvider::new("mock", vec![MockScript::Text {
+    reply: "hello".to_string(),
+    split: 3,      // three text deltas: exercises multi-delta rendering
+    delay_ms: 0,
+}]);
+runtime.register_provider(mock).unwrap();
+```
+
+Scripts run one per provider request, in order:
+
+| Script | Behavior |
+|---|---|
+| `Text { reply, split, delay_ms }` | Streams `reply` as `split` `text_delta` chunks (`split <= 1` = single chunk), sleeping `delay_ms` between chunks; ends with fixed `Usage` (10/5) and `Finish(Stop)` |
+| `ToolCall { tool, arguments_json }` | One `tool_call_delta` (index 0, id `mock_call_1`), then `Usage` and `Finish(ToolCalls)` |
+| `Fail(ProviderError)` | Fails the request with the given structured error; `status`/`network`/`retry_after_ms` pass through to `provider.retry` events and `turn.failed` |
+
+When the queue drains, further requests answer a single-delta text `"mock exhausted"` so long loops
+fail visibly instead of hanging. Sleeps and streams are cancellation-aware. Use it in tests only:
+never register it in production builds — it answers with static content and no network.
+
 ## Retry and failure policy
 
 `RetryConfig` defaults live in core: `max_retries = 3`, `base_delay_ms = 250`, `max_delay_ms = 8000`.

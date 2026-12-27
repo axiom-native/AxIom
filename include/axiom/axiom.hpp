@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -105,6 +106,25 @@ struct Result {
     const T& operator*() const { return *value; }
     T* operator->() { return &*value; }
     const T* operator->() const { return &*value; }
+
+    /// Propagates a failure unchanged: `return axiom::Result<T>::propagate(r);`
+    /// instead of re-packing `r.code`/`r.error` by hand. Passing an ok result
+    /// through is a no-op copy.
+    template <typename U>
+    static Result<U> propagate(const Result<U>& r) {
+        return r;
+    }
+
+    /// Monadic chaining: runs `f` on the value when ok, otherwise propagates the
+    /// failure. `f` must return a `Result<U>`.
+    template <typename F>
+    auto and_then(F&& f) const & -> std::invoke_result_t<F, const T&> {
+        using U = std::invoke_result_t<F, const T&>;
+        if (!is_ok()) {
+            return U::fail(code, error);
+        }
+        return f(*value);
+    }
 };
 
 template <>

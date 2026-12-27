@@ -93,17 +93,37 @@ impl fmt::Display for ErrorCode {
 }
 
 /// The uniform error payload crossing every AxIom boundary.
+///
+/// `status`, `network`, and `retry_after_ms` are optional provider diagnostics:
+/// present only when the error came from a provider failure that carried them
+/// (HTTP status, network classification, server-advised retry delay). Same-version
+/// additive fields: absent errors are unchanged on the wire.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AxiomError {
     pub code: ErrorCode,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
 }
 
 impl AxiomError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self::plain(code, message.into())
+    }
+
+    /// All convenience constructors funnel here: their errors never carry the
+    /// optional provider diagnostics.
+    fn plain(code: ErrorCode, message: String) -> Self {
         Self {
             code,
-            message: message.into(),
+            message,
+            status: None,
+            network: None,
+            retry_after_ms: None,
         }
     }
 
@@ -228,7 +248,13 @@ impl std::error::Error for ProviderError {}
 
 impl From<ProviderError> for AxiomError {
     fn from(value: ProviderError) -> Self {
-        AxiomError::provider_error(value.message)
+        AxiomError {
+            code: ErrorCode::ProviderError,
+            message: value.message,
+            status: value.status,
+            network: value.network,
+            retry_after_ms: value.retry_after_ms,
+        }
     }
 }
 

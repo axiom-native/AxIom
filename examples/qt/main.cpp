@@ -22,7 +22,6 @@ int main(int argc, char** argv) {
     const std::string echo_spec =
         "{\"name\":\"echo\",\"description\":\"Echo\",\"parameters\":{\"type\":\"object\","
         "\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}}";
-    if (!client->registerHostTool(echo_spec).is_ok()) return 1;
     const std::string slow_spec =
         "{\"name\":\"slow\",\"description\":\"Slow tool for progress and cancellation\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}}";
@@ -52,11 +51,11 @@ int main(int argc, char** argv) {
         app.exit(2);
     };
 
-    client->registerHandler(QStringLiteral("echo"), [&](const QJsonObject& args) -> QJsonValue {
+    if (!client->registerHandler(echo_spec, [&](const QJsonObject& args) -> QJsonValue {
         std::unique_lock<std::mutex> lock(m);
         handler_ok = cv.wait_for(lock, std::chrono::seconds(2), [&]() { return release; });
         return args.value(QStringLiteral("text"));
-    });
+    }).is_ok()) return 1;
     QTimer::singleShot(60, &app, [&]() {
         ++ticks;
         {

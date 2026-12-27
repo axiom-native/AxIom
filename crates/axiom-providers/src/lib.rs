@@ -2,6 +2,7 @@
 
 pub mod anthropic;
 mod http;
+pub mod mock;
 pub mod openai;
 pub mod retry;
 pub mod sse;
@@ -12,6 +13,7 @@ use axiom_core::config::{ProviderConfig, ProviderKind, validate_provider_config}
 use axiom_core::{AxiomError, Provider};
 
 pub use anthropic::Anthropic;
+pub use mock::{MockProvider, MockScript};
 pub use openai::OpenAiCompatible;
 pub use retry::RetryPolicy;
 

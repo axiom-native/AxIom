@@ -1,5 +1,13 @@
 // Qt6 Core adapter for AxIom: QObject client, per-stream polling threads, queued signals,
-// and a dedicated handler thread pool. Depends only on Qt6::Core and axiom.hpp.
+// and dedicated handler threads. Depends only on Qt6::Core and axiom.hpp.
+//
+// Teardown model: background resources (stream workers, handler threads, runtime handle,
+// hook unregistration, the shutdown flag) live in a SharedState whose lifetime is bound to
+// shared_ptr, so it can outlive the QObject. `delete client` therefore never blocks on a
+// user handler that is waiting for the destroying thread (e.g. a BlockingQueuedConnection
+// round-trip into the GUI thread, whose release would require ~QObject, i.e. after member
+// destruction): the destructor only flags teardown and hands every join to a detached
+// teardown thread. Handler tasks likewise touch only SharedState, never client members.
 #ifndef AXIOM_QT_AXIOMCLIENT_H
 #define AXIOM_QT_AXIOMCLIENT_H
 
@@ -9,18 +17,18 @@
 #include <QJsonValue>
 #include <QObject>
 #include <QString>
-#include <QThreadPool>
 
+#include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
-#include <thread>
 #include <vector>
 
 class StreamWorker;
+class AxiomClientSharedState;
 
 class AxiomClient : public QObject {
     Q_OBJECT
@@ -31,6 +39,8 @@ public:
     enum class ActionRisk { Read, Write, Destructive };
 
     axiom::Result<void> registerProviderBridge(const std::string& bridge_config_json);
+    /// Manual backfill path: registers the tool definition only; invocations arrive as
+    /// `toolRequested` signals and the host answers with `completeTool` itself.
     axiom::Result<void> registerHostTool(const std::string& tool_spec_json);
     axiom::Result<void> registerAction(const std::string& tool_spec_json,
                                        ActionRisk risk,
@@ -44,6 +54,13 @@ public:
     axiom::Result<void> unregisterHook(quint64 hook_id);
     /// Answers a pending `hook.request` with a `HookResponse` JSON object.
     axiom::Result<void> respondHook(quint64 request_id, const QJsonObject& response);
+    /// Installs the library log callback on the wrapped runtime.
+    ///
+    /// The callback is borrowed: strings are valid only for the duration of the call, it
+    /// may fire on any background thread, and it must not block, re-enter the client, or
+    /// unwind across the boundary. Re-install with `nullptr` before the host unloads or
+    /// destroys the client.
+    axiom::Result<void> setLogCallback(axiom_log_callback_t callback);
     axiom::Result<void> setContext(quint64 session_id, const QString& text);
     axiom::Result<void> createSession(const std::string& session_config_json,
                                       quint64* out_session_id);
@@ -70,13 +87,30 @@ public:
     /// Requests the stream worker to stop; the worker closes its cursor itself.
     void unsubscribe(quint64 session_id);
 
-    void registerHandler(const QString& tool_name,
-                         std::function<QJsonValue(const QJsonObject&)> handler);
+    /// Registers the tool definition and pairs it with a handler in one step.
+    ///
+    /// If the spec is invalid (not a JSON object, missing/empty `name`) or the runtime
+    /// rejects it (duplicate name, bad schema), the handler is NOT attached and the
+    /// registration error is returned unchanged. Mutually exclusive with the manual
+    /// `registerHostTool` + `toolRequested` path for the same tool name: a handler here
+    /// suppresses the signal for that tool.
+    axiom::Result<void> registerHandler(const std::string& tool_spec_json,
+                                        std::function<QJsonValue(const QJsonObject&)> handler);
+    /// Removes the handler of a previously `registerHandler`-registered tool; the tool
+    /// definition stays registered with the runtime (it can then be served manually via
+    /// `toolRequested`, or fully removed through the runtime's tool unregistration).
     void unregisterHandler(const QString& tool_name);
 
-    /// Requests graceful shutdown; `closed()` is emitted after all workers and pool tasks finish.
+    /// Requests graceful shutdown; `closed()` is emitted from the teardown thread after
+    /// all workers and handler tasks finish and the runtime is released. If you need the
+    /// signal on the destruction path, connect with Qt::DirectConnection or to an object
+    /// on a non-GUI thread: a queued connection needs a live event loop. If the client
+    /// is destroyed without a prior `shutdown()`, no `closed()` is emitted (the QObject
+    /// would be gone); teardown still completes on the background thread.
     void shutdown();
-    bool isShuttingDown() const { return shutting_down_; }
+    /// Acquire-ordered read of the shared teardown flag: handler tasks, workers, and the
+    /// event dispatcher check this to skip host callbacks once teardown begins.
+    bool isShuttingDown() const;
 
 signals:
     void event(const QJsonObject& event);
@@ -89,6 +123,7 @@ signals:
 
 private:
     friend class StreamWorker;
+    friend class AxiomClientSharedState;
     struct StreamSlot {
         std::shared_ptr<StreamWorker> worker;
         std::shared_ptr<axiom::EventStream> stream;
@@ -99,7 +134,6 @@ private:
     void handleToolInvocation(quint64 session_id, quint64 turn_id, quint64 invocation,
                               const QString& name, const QJsonObject& args);
     void handleHookRequest(const QJsonObject& event_obj, const QJsonObject& data);
-    bool completeToolFromPool(quint64 invocation_id, const QJsonObject& output);
     void resolvePendingApproval(quint64 invocation_id, bool allow);
     void denyApprovalsForSession(quint64 session_id, std::optional<quint64> turn_id);
     void denyAllApprovals();
@@ -111,20 +145,15 @@ private:
         quint64 invocation_id = 0;
     };
 
-    std::unique_ptr<axiom::Runtime> runtime_;
-    std::optional<quint64> approval_hook_id_;
+    /// Outlives the QObject so handler tasks can finish after `delete client` returns.
+    std::shared_ptr<AxiomClientSharedState> shared_;
     std::map<quint64, StreamSlot> streams_;
-    std::vector<std::shared_ptr<StreamWorker>> retiring_workers_;
-    std::vector<std::shared_ptr<StreamWorker>> shutting_workers_;
     std::mutex handlers_mutex_;
     std::map<QString, std::function<QJsonValue(const QJsonObject&)>> handlers_;
     std::map<QString, std::function<QJsonValue(const QJsonObject&)>> actions_;
     mutable std::map<quint64, PendingApproval> pending_approvals_;
     mutable std::mutex approvals_mutex_;
     bool interactive_approval_ = false;
-    QThreadPool handler_pool_;
-    bool shutting_down_ = false;
-    std::thread shutdown_thread_;
 };
 
 #endif  // AXIOM_QT_AXIOMCLIENT_H

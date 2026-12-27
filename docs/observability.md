@@ -28,7 +28,13 @@ by structured `LogRecord`s and, when enabled, `diagnostic` events.
 `session_id`, `parent_session_id`, `child_session_id`, `turn_id`, `invocation_id`, `request_id`,
 `parent_invocation_id`, `iteration`, `provider_id`, `model`, `tool_name`, `attempt`, `delay_ms`,
 `duration_ms`, `input_tokens`, `output_tokens`, `dropped_messages`, `budget_tokens`, `status`,
-`error_code`, `level`, `target`, `message`.
+`error_code`, `network`, `retry_after_ms`, `level`, `target`, `message`.
+
+`network` (`bool`) and `retry_after_ms` (`u64`, milliseconds) are provider-failure classifications
+carried over from the provider error, mirroring `status` (HTTP status code) on the same records;
+`turn failed` and `provider request failed` include them only when the underlying error carried them.
+As with every allowed field these are metadata only — request bodies, URLs, headers, and keys are
+never recorded.
 
 `LogRecord` has top-level `level`, `target`, and `message` fields plus a `fields` map. The runtime filters
 every entry placed in `fields` through `is_allowed_field`; top-level record fields are structured

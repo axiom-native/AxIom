@@ -36,6 +36,8 @@ pub const ALLOWED_FIELDS: &[&str] = &[
     "budget_tokens",
     "status",
     "error_code",
+    "network",
+    "retry_after_ms",
     "level",
     "target",
     "message",
