@@ -119,17 +119,22 @@ async fn run_turn(inner: Arc<RuntimeInner>, session: Arc<SessionState>, req: Tur
                 make_turn_failed(error.clone()),
             )
             .await;
-            inner.log(
-                DiagnosticLevel::Warn,
-                "axiom.turn",
-                "turn failed",
-                [
-                    ("session_id", Value::from(session.id.get())),
-                    ("turn_id", Value::from(turn_id.get())),
-                    ("status", Value::from("failed")),
-                    ("error_code", Value::from(ProviderError::CODE)),
-                ],
-            );
+            let mut fields: Vec<(&'static str, Value)> = vec![
+                ("session_id", Value::from(session.id.get())),
+                ("turn_id", Value::from(turn_id.get())),
+                ("status", Value::from("failed")),
+                ("error_code", Value::from(error.code.as_str())),
+            ];
+            if let Some(status) = error.status {
+                fields.push(("status", Value::from(u64::from(status))));
+            }
+            if let Some(network) = error.network {
+                fields.push(("network", Value::from(network)));
+            }
+            if let Some(retry_after_ms) = error.retry_after_ms {
+                fields.push(("retry_after_ms", Value::from(retry_after_ms)));
+            }
+            inner.log(DiagnosticLevel::Warn, "axiom.turn", "turn failed", fields);
             send_outcome(&session, turn_id, TurnOutcome::Failed { error });
         }
         TurnEnd::Cancelled => {
@@ -711,22 +716,32 @@ async fn run_iteration(
                         continue;
                     }
                 }
+                let mut fields: Vec<(&'static str, Value)> = vec![
+                    ("session_id", Value::from(state.session.id.get())),
+                    ("turn_id", Value::from(state.turn_id.get())),
+                    ("iteration", Value::from(iteration)),
+                    (
+                        "provider_id",
+                        Value::from(state.profile.provider_id.clone()),
+                    ),
+                    ("model", Value::from(state.profile.model.clone())),
+                    ("attempt", Value::from(attempt)),
+                    ("error_code", Value::from(ProviderError::CODE)),
+                ];
+                if let Some(status) = error.status {
+                    fields.push(("status", Value::from(u64::from(status))));
+                }
+                if let Some(network) = error.network {
+                    fields.push(("network", Value::from(network)));
+                }
+                if let Some(retry_after_ms) = error.retry_after_ms {
+                    fields.push(("retry_after_ms", Value::from(retry_after_ms)));
+                }
                 state.inner.log(
                     DiagnosticLevel::Warn,
                     "axiom.provider",
                     "provider request failed",
-                    [
-                        ("session_id", Value::from(state.session.id.get())),
-                        ("turn_id", Value::from(state.turn_id.get())),
-                        ("iteration", Value::from(iteration)),
-                        (
-                            "provider_id",
-                            Value::from(state.profile.provider_id.clone()),
-                        ),
-                        ("model", Value::from(state.profile.model.clone())),
-                        ("attempt", Value::from(attempt)),
-                        ("error_code", Value::from(ProviderError::CODE)),
-                    ],
+                    fields,
                 );
                 let _ = max_retries;
                 return Err(TurnEnd::Failed(AxiomError::from(error)));

@@ -658,6 +658,33 @@ emitted after workers and pool tasks finish and the runtime is released. Wait fo
 destruction) before destroying the client. The full host pattern is in
 [examples/qt/main.cpp](../examples/qt/main.cpp).
 
+#### Destruction contract
+
+`closed()` is emitted from the background shutdown thread, not from the thread that called
+`shutdown()`. During normal operation that is fine: the queued connection delivers it to a GUI object
+whose event loop is alive (the shipped tests use exactly this form). During *host destruction* the
+event loop may already be gone, so a host must receive `closed()` on the destruction path via
+`Qt::DirectConnection` or through an object living on a non-GUI thread — an auto connection to a GUI
+object is unreachable once the loop has stopped.
+
+The destructor itself never blocks on the host: it flags teardown *first* (pool tasks then skip host
+callbacks instead of waiting on a GUI thread that is busy destroying the client), interrupts and acks
+all stream workers, and only then joins the shutdown thread and the handler pool. This makes
+`delete client` on the GUI thread safe even while a pool task is still inside a host handler.
+
+Still, the recommended pattern is to keep GUI-thread code out of the teardown wait entirely:
+
+```cpp
+client->shutdown();
+QPointer<AxiomClient> reaped(client);
+QThread::create([reaped]() { if (AxiomClient* c = reaped.data()) delete c; })->start();
+// Detached reaper: the GUI thread returns immediately; the reaper performs the
+// blocking joins and deletes the client once they complete.
+```
+
+`delete client` on the GUI thread remains supported (the destructor is bounded), but the reaper
+pattern above is what an embedded host such as the Audacity agent panel uses.
+
 ### Tauri v2 (Rust kit)
 
 `crates/axiom-tauri` compiles without the optional `tauri` feature and introduces no WebView dependency.

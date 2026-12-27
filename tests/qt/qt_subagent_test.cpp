@@ -43,10 +43,6 @@ int main(int argc, char** argv) {
     CHECK(runtime_result.is_ok());
     auto client = new AxiomClient(std::make_unique<axiom::Runtime>(std::move(*runtime_result)));
     CHECK(client->registerProviderBridge("{\"id\":\"script\"}").is_ok());
-    const std::string echo_spec =
-        "{\"name\":\"echo\",\"description\":\"Echo\",\"parameters\":{\"type\":\"object\","
-        "\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}}";
-    CHECK(client->registerHostTool(echo_spec).is_ok());
     quint64 root_session = 0;
     CHECK(client->createSession(
               "{\"profile\":{\"provider_id\":\"script\",\"model\":\"fixture\","
@@ -66,10 +62,13 @@ int main(int argc, char** argv) {
     bool saw_turn_cancelled = false;
     bool saw_closed = false;
 
-    client->registerHandler(QStringLiteral("echo"), [&](const QJsonObject& args) -> QJsonValue {
+    const std::string echo_spec =
+        "{\"name\":\"echo\",\"description\":\"Echo\",\"parameters\":{\"type\":\"object\","
+        "\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}}";
+    CHECK(client->registerHandler(echo_spec, [&](const QJsonObject& args) -> QJsonValue {
         handler_calls.fetch_add(1);
         return QJsonValue(args.value(QStringLiteral("text")).toString());
-    });
+    }).is_ok());
 
     QObject::connect(client, &AxiomClient::event, client,
                      [&](const QJsonObject& event) {
