@@ -514,9 +514,10 @@ void AxiomClient::handleToolInvocation(quint64 session_id, quint64 turn_id, quin
     QPointer<AxiomClient> self(this);
     handler_pool_.start([self, invocation, handler, args]() {
         AxiomClient* client = self.data();
-        if (client) {
-            client->completeToolFromPool(invocation, invokeHandlerOutput(handler, args));
+        if (!client || client->isShuttingDown()) {
+            return;  // Teardown in progress: skip the handler, runtime is going away.
         }
+        client->completeToolFromPool(invocation, invokeHandlerOutput(handler, args));
     });
 }
 
@@ -621,22 +622,19 @@ void AxiomClient::shutdown() {
             if (worker) worker->wait();
         }
         pool->waitForDone();
-        AxiomClient* client = self.data();
-        if (client) {
-            QMetaObject::invokeMethod(
-                client,
-                [client]() {
-                    if (!client) return;
-                    // All worker threads and handler-pool tasks have finished; release the runtime
-                    // before notifying the host that teardown is complete.
-                    if (client->runtime_ && client->approval_hook_id_) {
-                        (void)client->runtime_->hook_unregister(*client->approval_hook_id_);
-                        client->approval_hook_id_.reset();
-                    }
-                    client->runtime_.reset();
-                    emit client->closed();
-                },
-                Qt::QueuedConnection);
+        // Emit from this background thread: during app teardown the GUI
+        // event loop may already be gone, and queueing back to it would
+        // leave `closed()` undelivered forever. A cross-thread signal is a
+        // no-op when no receiver is alive.
+        if (AxiomClient* client = self.data()) {
+            // All worker threads and handler-pool tasks have finished; release the runtime
+            // before notifying the host that teardown is complete.
+            if (client->runtime_ && client->approval_hook_id_) {
+                (void)client->runtime_->hook_unregister(*client->approval_hook_id_);
+                client->approval_hook_id_.reset();
+            }
+            client->runtime_.reset();
+            emit client->closed();
         }
     });
 }
