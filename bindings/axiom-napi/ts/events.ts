@@ -78,8 +78,17 @@ export interface TurnCompletedData {
   usage: Usage;
 }
 
+export interface AxiomErrorShape {
+  code: string;
+  message: string;
+  /** Present only when the error came from a provider failure that carried them. */
+  status?: number;
+  network?: boolean;
+  retry_after_ms?: number;
+}
+
 export interface TurnFailedData {
-  error: { code: string; message: string };
+  error: AxiomErrorShape;
 }
 
 export interface TurnCancelledData {

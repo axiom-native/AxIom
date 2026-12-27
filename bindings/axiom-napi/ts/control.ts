@@ -47,7 +47,7 @@ export interface ControlOptions {
 
 export type TurnOutcome =
   | { status: 'completed'; reason: string; final_message: Message; usage: Usage }
-  | { status: 'failed'; error: { code: string; message: string } }
+  | { status: 'failed'; error: { code: string; message: string; status?: number; network?: boolean; retry_after_ms?: number } }
   | { status: 'cancelled' };
 
 export class ActionRegistry {

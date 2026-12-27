@@ -106,13 +106,36 @@
       "type": "object"
     },
     "AxiomError": {
-      "description": "The uniform error payload crossing every AxIom boundary.",
+      "description": "The uniform error payload crossing every AxIom boundary.\n\n`status`, `network`, and `retry_after_ms` are optional provider diagnostics:\npresent only when the error came from a provider failure that carried them\n(HTTP status, network classification, server-advised retry delay). Same-version\nadditive fields: absent errors are unchanged on the wire.",
       "properties": {
         "code": {
           "$ref": "#/$defs/ErrorCode"
         },
         "message": {
           "type": "string"
+        },
+        "network": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "retry_after_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "status": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [

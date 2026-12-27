@@ -41,7 +41,6 @@ int main(int argc, char** argv) {
     const std::string manual_spec =
         "{\"name\":\"manual\",\"description\":\"Manual\",\"parameters\":{\"type\":\"object\","
         "\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}}";
-    CHECK(client->registerHostTool(echo_spec).is_ok());
     CHECK(client->registerHostTool(manual_spec).is_ok());
     quint64 session_id = 0;
     CHECK(client->createSession(
@@ -61,14 +60,14 @@ int main(int argc, char** argv) {
     std::atomic<bool> saw_closed{false};
     std::atomic<bool> timer_ticked{false};
 
-    client->registerHandler(QStringLiteral("echo"), [&](const QJsonObject& args) -> QJsonValue {
+    CHECK(client->registerHandler(echo_spec, [&](const QJsonObject& args) -> QJsonValue {
         handler_calls.fetch_add(1);
         std::unique_lock<std::mutex> lock(barrier_mutex);
         const bool ok = barrier_cv.wait_for(lock, std::chrono::seconds(3),
                                             [&]() { return barrier_released; });
         handler_saw_release = ok;
         return QJsonValue(args.value(QStringLiteral("text")).toString());
-    });
+    }).is_ok());
 
     QObject::connect(client, &AxiomClient::toolRequested, client,
                      [&](quint64 invocation, const QString& name, const QJsonObject& args) {

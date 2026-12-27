@@ -68,7 +68,7 @@ All sessionsâ€”whether unsubscribed, disconnected, or currently being consumedâ€
 
 ### 2.2 Error Codes and Entry Validation
 
-`AxiomError = {code, message}`; stable mapping (add-only, never remove or reuse):
+`AxiomError = {code, message, status?, network?, retry_after_ms?}`; the last three fields are optional provider diagnostics (HTTP status, network classification, server-advised retry delay) present only on provider failures that carried them; stable mapping (add-only, never remove or reuse):
 
 | Number | code / Meaning |
 |---|---|
@@ -123,7 +123,7 @@ Event envelope: `{schema_version:2, seq, session_id, turn_id: u64|null, ts_ms, t
 | `tool.completed` | `invocation_id, tool_call_id` plus flattened `ToolOutput`; cancellation uses `is_error:true, error.code:"cancelled"` and does not send a second tool terminal event |
 | `hook.request` | `hook_id, request_id, kind, payload`; payload reuses wire types: `{}` for `prompt_source`/`tool_provider`, `{invocation_id, tool_call_id, call: ToolCall, approval?: {title, risk}}` for `on_tool_call`, `{iteration, request: ChatRequest}` for `before_iteration`, `{iteration, messages: [Message]}` for `after_iteration` |
 | `provider.request` / `provider.retry` | `request_id, provider_id, request` (bridge only) / `attempt, delay_ms, error` (`attempt` is 1-based) |
-| `turn.completed` / `turn.failed` / `turn.cancelled` | `reason: complete\|max_iterations, final_message, usage` / `error` / `turn_id` |
+| `turn.completed` / `turn.failed` / `turn.cancelled` | `reason: complete\|max_iterations, final_message, usage` / `error` (which may carry the provider's `status`/`network`/`retry_after_ms` when it originated from a provider failure) / `turn_id` |
 | `subagent.started` / `subagent.finished` | `parent_session_id, child_session_id, invocation_id, status`; starts with `running`, ends with `completed\|failed\|cancelled` |
 | `diagnostic` | `level, target, message, fields`, sanitized metadata only |
 
