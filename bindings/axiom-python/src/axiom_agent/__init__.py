@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ._handlers import AsyncToolContext, ToolContext
 from .aio import AsyncEventStream, AsyncRuntime, AsyncSession
 from .errors import AxiomError
 from .runtime import EventStream, Runtime, Session
@@ -99,9 +100,13 @@ __all__ = [
     "AgentProfile",
     "ApprovalMetadata",
     "ApprovalPolicyConfig",
+    "ApprovalRequest",
+    "AsyncControlOptions",
+    "AsyncControlledSession",
     "AsyncEventStream",
     "AsyncRuntime",
     "AsyncSession",
+    "AsyncToolContext",
     "AxiomError",
     "AxiomErrorShape",
     "AxiomEvent",
@@ -109,6 +114,8 @@ __all__ = [
     "ChatRequest",
     "ContentPart",
     "ContextBudget",
+    "ControlOptions",
+    "ControlledSession",
     "DeltaData",
     "DiagnosticData",
     "DiagnosticEvent",
@@ -165,6 +172,7 @@ __all__ = [
     "ToolCall",
     "ToolCompletedData",
     "ToolCompletedEvent",
+    "ToolContext",
     "ToolInvocationRequestedData",
     "ToolInvocationRequestedEvent",
     "ToolOutput",
@@ -180,6 +188,7 @@ __all__ = [
     "TurnFailedData",
     "TurnFailedEvent",
     "TurnInput",
+    "TurnOutcome",
     "TurnPolicy",
     "TurnStartedData",
     "TurnStartedEvent",

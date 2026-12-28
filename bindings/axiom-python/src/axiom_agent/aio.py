@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import threading
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from types import TracebackType
 from typing import Any, Self, TypeVar, cast
 
@@ -13,11 +14,13 @@ from . import _native as native
 from ._core import _RuntimeCore, _SessionCore, _StreamCore
 from .errors import AxiomError
 from .types import (
+    ActionConfig,
     AxiomEvent,
     BridgeConfig,
     HookConfig,
     HookResponse,
     JsonObject,
+    JsonValue,
     ProviderError,
     RuntimeConfig,
     SessionConfig,
@@ -314,6 +317,26 @@ class AsyncRuntime:
         session_id = await asyncio.to_thread(self._core.create_session, encoded)
         return AsyncSession(self, session_id)
 
+    async def create_controlled_session(
+        self,
+        config: SessionConfig,
+        options: AsyncControlOptions | None = None,
+    ) -> AsyncControlledSession:
+        """Create a session owned by an asyncio event-pump wrapper."""
+        loop = self._bind_loop()
+        encoded = native.encode_json(config)
+        await asyncio.to_thread(self._core.acquire_approval_hook)
+        try:
+            session_id = await asyncio.to_thread(
+                self._core.create_session, encoded
+            )
+        except BaseException:
+            await asyncio.to_thread(self._core.release_approval_hook)
+            raise
+        return AsyncControlledSession(
+            self, session_id, loop, options, _hook_acquired=True
+        )
+
     def session(self, session_id: int) -> AsyncSession:
         return AsyncSession(self, session_id)
 
@@ -339,9 +362,50 @@ class AsyncRuntime:
         encoded = native.encode_json(spec)
         await self._dispatch(self._core.register_tool, encoded)
 
+    async def register_tool(
+        self,
+        spec: ToolSpec,
+        handler: Callable[[JsonObject, AsyncToolContext], Awaitable[JsonValue]],
+    ) -> None:
+        """Register a host tool with an async handler for controlled sessions."""
+        if not inspect.iscoroutinefunction(handler):
+            raise AxiomError(
+                "invalid_argument",
+                "AsyncRuntime requires an async tool handler",
+            )
+        encoded = native.encode_json(spec)
+        await self._dispatch(self._core.register_tool, encoded)
+        self._core.set_handler(spec["name"], handler)
+
     async def unregister_tool(self, name: str) -> None:
         encoded = native.encode_cstr(name, "name")
         await self._dispatch(self._core.unregister_tool, encoded)
+        self._core.delete_handler(name)
+
+    async def register_action(
+        self,
+        action: ActionConfig,
+        handler: Callable[[JsonObject, AsyncToolContext], Awaitable[JsonValue]]
+        | None = None,
+    ) -> None:
+        """Register an action tool and optionally store its async handler."""
+        if handler is not None and not inspect.iscoroutinefunction(handler):
+            raise AxiomError(
+                "invalid_argument",
+                "AsyncRuntime requires an async tool handler",
+            )
+        encoded = native.encode_json(action)
+        await self._dispatch(self._core.register_action, encoded)
+        name = action["tool"]["name"]
+        if handler is None:
+            self._core.delete_handler(name)
+        else:
+            self._core.set_handler(name, handler)
+
+    async def unregister_action(self, name: str) -> None:
+        encoded = native.encode_cstr(name, "name")
+        await self._dispatch(self._core.unregister_action, encoded)
+        self._core.delete_handler(name)
 
     async def complete_tool(self, invocation_id: int, output: ToolOutput) -> None:
         encoded = native.encode_json(output)
@@ -381,11 +445,37 @@ class AsyncRuntime:
         )
 
     async def _shutdown_cleanup(self) -> None:
+        first_error: AxiomError | None = None
+        controlled = [
+            wrapper
+            for wrapper in self._core.async_controlled_sessions()
+            if isinstance(wrapper, AsyncControlledSession)
+        ]
+        for wrapper in controlled:
+            try:
+                await wrapper.close()
+            except AxiomError as exc:
+                if first_error is None:
+                    first_error = exc
+        self._core.shutdown_async_executor()
         with self._lock:
             streams = list(self._streams)
         if streams:
-            await asyncio.gather(*(stream.aclose() for stream in streams))
-        await asyncio.to_thread(self._core.finish_shutdown)
+            results = await asyncio.gather(
+                *(stream.aclose() for stream in streams),
+                return_exceptions=True,
+            )
+            for result in results:
+                if first_error is None and isinstance(result, AxiomError):
+                    first_error = result
+        try:
+            await asyncio.to_thread(self._core.finish_shutdown)
+        except AxiomError as exc:
+            if first_error is None:
+                raise
+            raise first_error from exc
+        if first_error is not None:
+            raise first_error
 
     async def shutdown(self) -> None:
         """Shut down once; callers share one cleanup task via ``shield``."""

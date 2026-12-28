@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections import deque
+from collections.abc import Callable
 from types import TracebackType
 from typing import Any, Self, cast
 
@@ -11,11 +12,13 @@ from . import _native as native
 from ._core import _RuntimeCore, _SessionCore, _StreamCore
 from .errors import AxiomError
 from .types import (
+    ActionConfig,
     AxiomEvent,
     BridgeConfig,
     HookConfig,
     HookResponse,
     JsonObject,
+    JsonValue,
     ProviderError,
     RuntimeConfig,
     SessionConfig,
@@ -217,6 +220,23 @@ class Runtime:
         session_id = self._core.create_session(native.encode_json(config))
         return Session(self, session_id)
 
+    def create_controlled_session(
+        self,
+        config: SessionConfig,
+        options: ControlOptions | None = None,
+    ) -> ControlledSession:
+        """Create a session owned by a serialized event-pump wrapper."""
+        encoded = native.encode_json(config)
+        self._core.acquire_approval_hook()
+        try:
+            session_id = self._core.create_session(encoded)
+        except BaseException:
+            self._core.release_approval_hook()
+            raise
+        return ControlledSession(
+            self, session_id, options, _hook_acquired=True
+        )
+
     def session(self, session_id: int) -> Session:
         """Open a handle for an existing session ID without a native call."""
         return Session(self, session_id)
@@ -244,9 +264,47 @@ class Runtime:
         """Register a host tool whose invocations are completed manually."""
         self._core.register_tool(native.encode_json(spec))
 
+    def register_tool(
+        self,
+        spec: ToolSpec,
+        handler: Callable[[JsonObject, ToolContext], JsonValue],
+    ) -> None:
+        """Register a host tool with a handler auto-dispatched by controlled sessions."""
+        if not callable(handler):
+            raise AxiomError(
+                "invalid_argument", "handler must be callable"
+            )
+        encoded = native.encode_json(spec)
+        self._core.register_tool(encoded)
+        self._core.set_handler(spec["name"], handler)
+
     def unregister_tool(self, name: str) -> None:
-        """Unregister a tool by name."""
+        """Unregister a tool by name and remove any stored handler."""
         self._core.unregister_tool(native.encode_cstr(name, "name"))
+        self._core.delete_handler(name)
+
+    def register_action(
+        self,
+        action: ActionConfig,
+        handler: Callable[[JsonObject, ToolContext], JsonValue] | None = None,
+    ) -> None:
+        """Register an action tool and optionally store its auto-dispatch handler."""
+        if handler is not None and not callable(handler):
+            raise AxiomError(
+                "invalid_argument", "handler must be callable"
+            )
+        encoded = native.encode_json(action)
+        self._core.register_action(encoded)
+        name = action["tool"]["name"]
+        if handler is None:
+            self._core.delete_handler(name)
+        else:
+            self._core.set_handler(name, handler)
+
+    def unregister_action(self, name: str) -> None:
+        """Unregister an action tool by name and remove any stored handler."""
+        self._core.unregister_action(native.encode_cstr(name, "name"))
+        self._core.delete_handler(name)
 
     def complete_tool(self, invocation_id: int, output: ToolOutput) -> None:
         """Backfill the result of a host tool invocation."""

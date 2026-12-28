@@ -9,12 +9,21 @@ private ``_TEARDOWN_PERMIT`` while the runtime is shutting down.
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Any, cast
+from typing import Any, TypeAlias, cast
 
 from . import _native as native
+
+_ISOLATED_ERRORS = (Exception,)
+from ._handlers import (
+    AsyncExecutor,
+    HandlerRegistry,
+    SyncExecutor,
+)
 from .errors import AxiomError
+
+CancelListener: TypeAlias = Callable[[int, set[int], int, int, bool], None]
 
 
 class _TeardownPermit:
@@ -44,6 +53,30 @@ class _RuntimeCore:
         self._finishing = False
         self._finished = False
         self._finish_error: AxiomError | None = None
+        self._handlers = HandlerRegistry()
+        self._executor_cond = threading.Condition(threading.Lock())
+        self._sync_executor: SyncExecutor | None = None
+        self._async_executor: AsyncExecutor | None = None
+        self._async_executor_loop: Any = None
+        self._sync_executor_closed = False
+        self._async_executor_closed = False
+        self._sync_controlled: set[Any] = set()
+        self._async_controlled: set[Any] = set()
+        self._cancel_cond = threading.Condition(threading.Lock())
+        self._cancel_listeners: set[CancelListener] = set()
+        self._cancelled_turns: set[tuple[int, int]] = set()
+        self._cancelled_invocations: set[int] = set()
+        self._parents: dict[int, int] = {}
+        self._children: dict[int, set[int]] = {}
+        self._shutdown_cancelled = False
+        self._approval_cond = threading.Condition(threading.Lock())
+        self._approval_state = "idle"  # idle | registering | ready | closing
+        self._approval_hook_id: int | None = None
+        self._approval_refs = 0
+        self._log_callback_state = "idle"  # idle | updating
+        self._log_callback_ref: Any = None
+        self._log_callback_c: Any = None
+        self._log_callback_cond = threading.Condition(threading.Lock())
 
     def _require_entry_locked(self, permit: _TeardownPermit | None) -> int:
         if permit is None:
@@ -131,8 +164,21 @@ class _RuntimeCore:
     ) -> None:
         sid = native.validate_id(session_id, name="session_id")
         tid = native.validate_id(turn_id, name="turn_id")
-        with self._active_call(permit) as ptr:
-            native.cancel_turn(self._lib, ptr, sid, tid)
+        with self._cancel_cond:
+            self._cancelled_turns.add((sid, tid))
+            scope = self._descendants_locked(sid)
+            listeners = list(self._cancel_listeners)
+        self._notify_cancel_listeners(
+            listeners, sid, scope, tid, 0, False
+        )
+        try:
+            with self._active_call(permit) as ptr:
+                native.cancel_turn(self._lib, ptr, sid, tid)
+        except AxiomError as exc:
+            if exc.code == "not_found":
+                with self._cancel_cond:
+                    self._cancelled_turns.discard((sid, tid))
+            raise
 
     def cancel_invocation(
         self,
@@ -143,8 +189,238 @@ class _RuntimeCore:
     ) -> None:
         sid = native.validate_id(session_id, name="session_id")
         iid = native.validate_id(invocation_id, name="invocation_id")
-        with self._active_call(permit) as ptr:
-            native.cancel_invocation(self._lib, ptr, sid, iid)
+        with self._cancel_cond:
+            self._cancelled_invocations.add(iid)
+            listeners = list(self._cancel_listeners)
+        self._notify_cancel_listeners(
+            listeners, sid, {sid}, 0, iid, False
+        )
+        try:
+            with self._active_call(permit) as ptr:
+                native.cancel_invocation(self._lib, ptr, sid, iid)
+        except AxiomError as exc:
+            if exc.code == "not_found":
+                with self._cancel_cond:
+                    self._cancelled_invocations.discard(iid)
+            raise
+
+    def _descendants_locked(self, session_id: int) -> set[int]:
+        scope = {session_id}
+        stack = [session_id]
+        while stack:
+            current = stack.pop()
+            for child in self._children.get(current, ()):
+                if child not in scope:
+                    scope.add(child)
+                    stack.append(child)
+        return scope
+
+    @staticmethod
+    def _notify_cancel_listeners(
+        listeners: list[CancelListener],
+        root_session_id: int,
+        scope: set[int],
+        turn_id: int,
+        invocation_id: int,
+        all_flag: bool,
+    ) -> None:
+        for listener in listeners:
+            try:
+                listener(
+                    root_session_id,
+                    scope,
+                    turn_id,
+                    invocation_id,
+                    all_flag,
+                )
+            except _ISOLATED_ERRORS:
+                _ = None
+
+    def add_cancel_listener(self, listener: CancelListener) -> None:
+        with self._cancel_cond:
+            self._cancel_listeners.add(listener)
+
+    def remove_cancel_listener(self, listener: CancelListener) -> None:
+        with self._cancel_cond:
+            self._cancel_listeners.discard(listener)
+
+    def register_child_session(self, parent_id: int, child_id: int) -> None:
+        with self._cancel_cond:
+            self._parents[child_id] = parent_id
+            self._children.setdefault(parent_id, set()).add(child_id)
+
+    def is_scope_cancelling(
+        self,
+        session_id: int,
+        turn_id: int,
+        invocation_id: int,
+    ) -> bool:
+        with self._cancel_cond:
+            if self._shutdown_cancelled:
+                return True
+            if invocation_id in self._cancelled_invocations:
+                return True
+            if (session_id, turn_id) in self._cancelled_turns:
+                return True
+            current = session_id
+            visited: set[int] = set()
+            while current in self._parents and current not in visited:
+                visited.add(current)
+                parent = self._parents[current]
+                if any(
+                    sid == parent
+                    for sid, _tid in self._cancelled_turns
+                ):
+                    return True
+                current = parent
+            return False
+
+    def is_shutdown_cancelled(self) -> bool:
+        with self._cancel_cond:
+            return self._shutdown_cancelled
+
+    def clear_turn_cancel(self, session_id: int, turn_id: int) -> None:
+        with self._cancel_cond:
+            self._cancelled_turns.discard((session_id, turn_id))
+
+    def clear_invocation_cancel(self, invocation_id: int) -> None:
+        with self._cancel_cond:
+            self._cancelled_invocations.discard(invocation_id)
+
+    # -- handlers and executors --------------------------------------------
+
+    def get_handler(self, name: str) -> Callable[..., Any] | None:
+        return self._handlers.get(name)
+
+    def set_handler(self, name: str, handler: Callable[..., Any]) -> None:
+        self._handlers.set(name, handler)
+
+    def delete_handler(self, name: str) -> None:
+        self._handlers.delete(name)
+
+    def ensure_sync_executor(self) -> SyncExecutor:
+        with self._executor_cond:
+            if self._sync_executor_closed:
+                raise _invalid_state("runtime is shutting down")
+            executor = self._sync_executor
+            if executor is None:
+                with self._cond:
+                    if self._state != "open":
+                        raise _invalid_state("runtime is shutting down")
+                executor = SyncExecutor()
+                self._sync_executor = executor
+            return executor
+
+    def ensure_async_executor(self, loop: Any) -> AsyncExecutor:
+        with self._executor_cond:
+            if self._async_executor_closed:
+                raise _invalid_state("runtime is shutting down")
+            executor = self._async_executor
+            if executor is None:
+                with self._cond:
+                    if self._state != "open":
+                        raise _invalid_state("runtime is shutting down")
+                executor = AsyncExecutor(loop)
+                self._async_executor = executor
+                self._async_executor_loop = loop
+            elif self._async_executor_loop is not loop:
+                raise _invalid_state("runtime is bound to another event loop")
+            return executor
+
+    def shutdown_sync_executor(self) -> None:
+        with self._executor_cond:
+            self._sync_executor_closed = True
+            executor = self._sync_executor
+        if executor is not None:
+            executor.shutdown()
+
+    def shutdown_async_executor(self) -> None:
+        with self._executor_cond:
+            self._async_executor_closed = True
+            executor = self._async_executor
+        if executor is not None:
+            executor.shutdown()
+
+    # -- controlled session registry and approval hook ---------------------
+
+    def register_sync_controlled(self, wrapper: Any) -> None:
+        with self._cond:
+            self._sync_controlled.add(wrapper)
+
+    def unregister_sync_controlled(self, wrapper: Any) -> None:
+        with self._cond:
+            self._sync_controlled.discard(wrapper)
+
+    def register_async_controlled(self, wrapper: Any) -> None:
+        with self._cond:
+            self._async_controlled.add(wrapper)
+
+    def unregister_async_controlled(self, wrapper: Any) -> None:
+        with self._cond:
+            self._async_controlled.discard(wrapper)
+
+    def sync_controlled_sessions(self) -> list[Any]:
+        with self._cond:
+            return list(self._sync_controlled)
+
+    def async_controlled_sessions(self) -> list[Any]:
+        with self._cond:
+            return list(self._async_controlled)
+
+    def acquire_approval_hook(self) -> None:
+        with self._approval_cond:
+            while self._approval_state in ("registering", "closing"):
+                self._approval_cond.wait()
+            if self._approval_state == "ready":
+                self._approval_refs += 1
+                return
+            self._approval_state = "registering"
+        config = native.encode_json(
+            {"kind": "on_tool_call", "approval_policy": {"auto_allow": []}}
+        )
+        try:
+            hook_id = self.register_hook(config)
+        except BaseException:
+            with self._approval_cond:
+                self._approval_state = "idle"
+                self._approval_cond.notify_all()
+            raise
+        with self._approval_cond:
+            self._approval_hook_id = hook_id
+            self._approval_refs = 1
+            self._approval_state = "ready"
+            self._approval_cond.notify_all()
+
+    def release_approval_hook(self) -> AxiomError | None:
+        with self._approval_cond:
+            while self._approval_state == "registering":
+                self._approval_cond.wait()
+            if self._approval_state != "ready" or self._approval_refs <= 0:
+                return None
+            self._approval_refs -= 1
+            if self._approval_refs > 0:
+                return None
+            self._approval_state = "closing"
+            hook_id = self._approval_hook_id
+            self._approval_hook_id = None
+        error: AxiomError | None = None
+        if hook_id is not None:
+            try:
+                self.unregister_hook(hook_id, permit=_TEARDOWN_PERMIT)
+            except AxiomError as exc:
+                if exc.code != "not_found" and not self._runtime_gone(exc):
+                    error = exc
+        with self._approval_cond:
+            self._approval_refs = 0
+            self._approval_state = "idle"
+            self._approval_cond.notify_all()
+        return error
+
+    def _runtime_gone(self, error: AxiomError) -> bool:
+        if error.code != "invalid_state":
+            return False
+        with self._cond:
+            return self._state != "open"
 
     def set_context(self, session_id: int, context: bytes | None) -> None:
         sid = native.validate_id(session_id, name="session_id")
@@ -272,11 +548,29 @@ class _RuntimeCore:
                 self._state = "shutting_down"
             streams = list(self._streams)
             self._cond.notify_all()
+        with self._cancel_cond:
+            self._shutdown_cancelled = True
+            listeners = list(self._cancel_listeners)
+        self._notify_cancel_listeners(
+            listeners, 0, set(), 0, 0, True
+        )
         for stream in streams:
             stream.begin_close()
 
+    def close_sync_controlled_sessions(self) -> AxiomError | None:
+        """Close every synchronous controlled session, returning the first error."""
+        first_error: AxiomError | None = None
+        for wrapper in self.sync_controlled_sessions():
+            try:
+                wrapper.close()
+            except AxiomError as exc:
+                if first_error is None:
+                    first_error = exc
+        return first_error
+
     def _finish_sequence(self) -> AxiomError | None:
         first_error: AxiomError | None = None
+        self.shutdown_sync_executor()
         try:
             with self._active_call(_TEARDOWN_PERMIT) as ptr:
                 native.shutdown_runtime(self._lib, ptr)
@@ -299,6 +593,7 @@ class _RuntimeCore:
         runtime_ptr = self._ptr
         if runtime_ptr is not None:
             native.free_runtime(self._lib, runtime_ptr)
+        self._handlers.clear()
         return first_error
 
     def finish_shutdown(self) -> None:
@@ -339,7 +634,16 @@ class _RuntimeCore:
     def shutdown(self) -> None:
         """Synchronous teardown: begin closing, finish natively, and free."""
         self.begin_shutdown()
-        self.finish_shutdown()
+        first_error = self.close_sync_controlled_sessions()
+        finish_error: AxiomError | None = None
+        try:
+            self.finish_shutdown()
+        except AxiomError as exc:
+            finish_error = exc
+        if first_error is not None:
+            raise first_error
+        if finish_error is not None:
+            raise finish_error
 
 
 class _SessionCore:
