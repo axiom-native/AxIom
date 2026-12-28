@@ -64,11 +64,10 @@ if (lane('--rust')) {
   run('cargo', ['fmt', '--all', '--', '--check']);
   run('cargo', ['clippy', '--workspace', '--all-targets', '--', '-D', 'warnings']);
   run('cargo', ['metadata', '--no-deps', '--format-version', '1']);
-  run('cargo', ['test', '-p', 'axiom-agent-core', '--lib']);
   run('cargo', ['test', '-p', 'axiom-agent-core', '--lib', '--test', 'contracts']);
   run('cargo', ['run', '-p', 'axiom-agent-core', '--example', 'export_schema', '--', '--check']);
-  run('cargo', ['test', '-p', 'axiom-agent-providers', '--test', 'retry', '--test', 'streaming']);
-  run('cargo', ['test', '-p', 'axiom-agent-runtime', '--test', 'contracts', '--test', 'sessions', '--test', 'events', '--test', 'turns', '--test', 'tools', '--test', 'bridge', '--test', 'extensions', '--test', 'host', '--test', 'hooks', '--test', 'context_budget', '--test', 'store', '--test', 'subagent', '--test', 'telemetry']);
+  run('cargo', ['test', '-p', 'axiom-agent-providers', '--lib', '--test', 'retry', '--test', 'streaming']);
+  run('cargo', ['test', '-p', 'axiom-agent-runtime', '--test', 'contracts', '--test', 'sessions', '--test', 'events', '--test', 'turns', '--test', 'tools', '--test', 'bridge', '--test', 'extensions', '--test', 'host', '--test', 'hooks', '--test', 'context_budget', '--test', 'store', '--test', 'subagent', '--test', 'telemetry', '--test', 'control', '--test', 'mock_provider']);
   run('cargo', ['test', '-p', 'axiom-agent-capi', '--lib', '--test', 'ffi']);
   run('cargo', ['test', '-p', 'axiom-agent-tauri', '--features', 'tauri', '--test', 'commands']);
 }

@@ -83,11 +83,10 @@ jobs:
           . scripts/ci/git_bash_env.sh
           cargo metadata --no-deps --format-version 1 > /dev/null
           node scripts/names.mjs --check
-          cargo test -p axiom-agent-core --lib
           cargo test -p axiom-agent-core --lib --test contracts
           cargo run -p axiom-agent-core --example export_schema -- --check
-          cargo test -p axiom-agent-providers --test retry --test streaming
-          cargo test -p axiom-agent-runtime --test contracts --test sessions --test events --test turns --test tools --test bridge --test extensions --test host --test hooks --test context_budget --test store --test subagent --test telemetry
+          cargo test -p axiom-agent-providers --lib --test retry --test streaming
+          cargo test -p axiom-agent-runtime --test contracts --test sessions --test events --test turns --test tools --test bridge --test extensions --test host --test hooks --test context_budget --test store --test subagent --test telemetry --test control --test mock_provider
           cargo test -p axiom-agent-capi --lib --test ffi
           cargo test -p axiom-agent-tauri --features tauri --test commands
       - name: Verify generated C header
@@ -115,8 +114,6 @@ jobs:
           npm --prefix bindings/axiom-napi ci
           npm --prefix bindings/axiom-napi run build
           npm --prefix bindings/axiom-napi test
-          npm --prefix bindings/axiom-napi run parity
-          npm --prefix bindings/axiom-napi run pack:platform
       - name: Cross-language parity
         shell: bash
         run: |
