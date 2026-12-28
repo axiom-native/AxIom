@@ -53,7 +53,13 @@ _POLL_WORKERS = 64
 
 
 class AsyncEventStream:
-    """Single-consumer async event stream with off-loop polling and close."""
+    """Single-consumer async event stream with off-loop polling and close.
+
+    A cancelled ``__anext__`` waiter (e.g. ``asyncio.wait_for`` or
+    ``asyncio.timeout``) releases its claim on the in-flight poll, and the
+    next ``__anext__`` attaches to that poll. Only two concurrent callers
+    raise ``invalid_state``.
+    """
 
     def __init__(
         self,
@@ -76,6 +82,7 @@ class AsyncEventStream:
         self._worker_active = False
         self._worker_task: asyncio.Task[list[AxiomEvent] | None] | None = None
         self._worker_waiter: asyncio.Future[None] | None = None
+        self._awaiting = False
         self._close_task: asyncio.Task[None] | None = None
         runtime._register_stream(self)
 
@@ -130,6 +137,7 @@ class AsyncEventStream:
             if self._state == "open":
                 self._pending = pending
             self._worker_active = False
+            self._awaiting = False
             self._worker_task = None
             waiter = self._worker_waiter
             self._worker_waiter = None
@@ -144,8 +152,20 @@ class AsyncEventStream:
         task = loop.create_task(self._runtime._poll(self._worker_body))
         task.add_done_callback(self._worker_finished)
         self._worker_active = True
+        self._awaiting = True
         self._worker_task = task
         self._worker_waiter = waiter
+        return waiter
+
+    def _attach_wait_locked(
+        self, loop: asyncio.AbstractEventLoop
+    ) -> asyncio.Future[None]:
+        """Reuse an in-flight worker's waiter after its previous waiter left."""
+        self._awaiting = True
+        waiter = self._worker_waiter
+        if waiter is None or waiter.done():
+            waiter = loop.create_future()
+            self._worker_waiter = waiter
         return waiter
 
     def __aiter__(self) -> AsyncEventStream:
@@ -167,13 +187,24 @@ class AsyncEventStream:
                 if pending is not _NO_PENDING:
                     self._pending = _NO_PENDING
                 elif self._worker_active:
-                    raise AxiomError(
-                        "invalid_state", "stream already has an in-flight poll"
-                    )
+                    if self._awaiting:
+                        raise AxiomError(
+                            "invalid_state",
+                            "stream already has an in-flight poll",
+                        )
+                    waiter = self._attach_wait_locked(loop)
                 else:
                     waiter = self._start_worker_locked(loop)
             if waiter is not None:
-                await asyncio.shield(waiter)
+                try:
+                    await asyncio.shield(waiter)
+                except asyncio.CancelledError:
+                    # Cancelled caller (e.g. asyncio.wait_for timeout):
+                    # release the claim so the next __anext__ can attach.
+                    with self._cond:
+                        if self._worker_waiter is waiter:
+                            self._awaiting = False
+                    raise
                 continue
             kind, value = cast(tuple[str, Any], pending)
             if kind == "error":
@@ -207,6 +238,7 @@ class AsyncEventStream:
                 self._core = None
                 self._buffer.clear()
                 self._pending = _NO_PENDING
+                self._awaiting = False
                 self._worker_task = None
                 waiter = self._worker_waiter
                 self._worker_waiter = None
