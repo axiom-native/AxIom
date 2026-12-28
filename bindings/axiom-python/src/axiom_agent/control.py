@@ -1164,6 +1164,7 @@ class AsyncControlledSession(_BaseControlled):
         )
 
     async def _pump_session(self, session_id: int) -> None:
+        runtime = cast("AsyncRuntime", self._runtime)
         try:
             while True:
                 with self._lock:
@@ -1173,7 +1174,7 @@ class AsyncControlledSession(_BaseControlled):
                 if stream is None:
                     break
                 try:
-                    batch = await asyncio.to_thread(stream.poll, 50)
+                    batch = await runtime._poll(stream.poll, 50)
                 except AxiomError as exc:
                     with self._lock:
                         is_open = self._state == _OPEN
@@ -1232,11 +1233,12 @@ class AsyncControlledSession(_BaseControlled):
                     self._pump_tasks.pop(session_id, None)
 
     async def _close_child_async(self, child_id: int) -> None:
+        runtime = cast("AsyncRuntime", self._runtime)
         with self._lock:
             stream = self._streams.pop(child_id, None)
         if stream is not None:
             try:
-                await asyncio.to_thread(stream.close)
+                await runtime._poll(stream.close)
             except AxiomError:
                 pass
 
@@ -1308,6 +1310,7 @@ class AsyncControlledSession(_BaseControlled):
         future.set_result(outcome)
 
     async def _subscribe_child_async(self, event: dict[str, Any]) -> None:
+        runtime = cast("AsyncRuntime", self._runtime)
         data = event.get("data")
         if not isinstance(data, dict):
             return
@@ -1334,7 +1337,7 @@ class AsyncControlledSession(_BaseControlled):
                 self._start_pump_locked(child_id, self._loop)
         if close_stream:
             try:
-                await asyncio.to_thread(stream.close)
+                await runtime._poll(stream.close)
             except AxiomError:
                 pass
 
@@ -1577,9 +1580,10 @@ class AsyncControlledSession(_BaseControlled):
             with self._lock:
                 streams = list(self._streams.values())
                 self._streams.clear()
+            runtime = cast("AsyncRuntime", self._runtime)
             for stream in streams:
                 try:
-                    await asyncio.to_thread(stream.close)
+                    await runtime._poll(stream.close)
                 except AxiomError as exc:
                     if first_error is None:
                         first_error = exc
