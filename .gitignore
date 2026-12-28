@@ -12,6 +12,19 @@ examples/tauri/dist/
 examples/tauri/src-tauri/target/
 examples/tauri/src-tauri/gen/
 examples/qt/build/
+bindings/axiom-python/build/
+bindings/axiom-python/dist/
+
+# Python caches and build metadata
+__pycache__/
+*.py[cod]
+*.egg-info/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.venv/
+*.whl
+
 *.pdb
 *.exp
 *.lib
