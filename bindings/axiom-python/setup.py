@@ -11,7 +11,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from setuptools import Distribution, find_packages, setup
+from setuptools import Distribution, setup
 from setuptools.command.bdist_wheel import bdist_wheel
 from setuptools.command.build_py import build_py
 
@@ -68,14 +68,6 @@ class BdistWheel(bdist_wheel):
 
 
 setup(
-    name="axiom-agent",
-    version="1.0.0",
-    description="AxIom Python host binding over the stable C ABI",
-    python_requires=">=3.11",
-    license={"file": "LICENSE"},
-    package_dir={"": "src"},
-    packages=find_packages(where="src"),
-    package_data={"axiom_agent": ["py.typed"]},
     cmdclass={"build_py": BuildPy, "bdist_wheel": BdistWheel},
     distclass=BinaryDistribution,
 )

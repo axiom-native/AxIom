@@ -17,9 +17,9 @@ AxIom is an in-process agent runtime written in Rust. It provides the complete m
 provider streaming, tool execution, sessions, cancellation, subagents, and observability — while leaving
 credentials, UI, storage, and application lifecycle under host control.
 
-One runtime exports a stable C ABI and first-class bindings for Rust, C++/Qt, Node/Electron, and
-Tauri v2, so the same agent behavior and event contract can power CLI tools, native desktop apps,
-Electron apps, Tauri apps, and Rust services.
+One runtime exports a stable C ABI and first-class bindings for Rust, C++/Qt, Node/Electron, Python,
+and Tauri v2, so the same agent behavior and event contract can power CLI tools, native desktop apps,
+Electron apps, Tauri apps, and Rust and Python services.
 
 ## Why AxIom
 
@@ -42,7 +42,7 @@ Electron apps, Tauri apps, and Rust services.
 
 ```mermaid
 flowchart LR
-    Host["Host application<br/>UI · CLI · credentials · tools · storage"] --> Entry["Embedding surface<br/>Rust · C ABI / C++ · Node/TS<br/>GUI kits: Qt · Electron · Tauri"]
+    Host["Host application<br/>UI · CLI · credentials · tools · storage"] --> Entry["Embedding surface<br/>Rust · C ABI / C++ · Node/TS · Python<br/>GUI kits: Qt · Electron · Tauri"]
     Entry --> Runtime["AxIom runtime<br/>turns · sessions · events · cancellation · subagents"]
     Runtime --> Providers["Providers<br/>OpenAI-compatible · Anthropic · custom bridge"]
     Runtime --> Tools["Tools<br/>Rust tools · host tools · extensions"]
@@ -61,7 +61,7 @@ Those concerns stay in the host application or integrate through tools, prompts,
 | Events | Per-session contiguous sequence numbers, bounded replayable streams, resubscription cursors, backpressure, single-consumer enforcement |
 | Tools & extensions | Schema-validated tool registry, Rust and host tools, prompt sources, turn hooks, tool providers, custom `SessionStore` |
 | Subagents | Depth and concurrency limits, isolated child sessions and event streams, independent cancellation, parent/child summary events |
-| Integrations | Stable C ABI, C++17 RAII wrapper, Node/TypeScript npm binding, CLI host examples, Qt6 Core / Electron / Tauri v2 integration kits |
+| Integrations | Stable C ABI, C++17 RAII wrapper, Node/TypeScript npm binding, Python binding, CLI host examples, Qt6 Core / Electron / Tauri v2 integration kits |
 | Observability | Unified tracing spans, structured log sink, sanitized diagnostic events, metrics-friendly usage and error metadata |
 
 ## Supported providers
@@ -81,7 +81,7 @@ for the host-side recipe.
 
 CI gates every change on `cargo audit` (RustSec advisories), `cargo deny`
 (licenses and duplicate-dependency posture), clippy, and the full
-cross-language contract parity suite (Rust, Node, C++ over shared vectors).
+cross-language contract parity suite (Rust, Node, C++, Python over shared vectors).
 Wire compatibility is versioned: `schema_version` (events/config) and
 `abi_version` (C ABI) evolve additively unless explicitly bumped; error codes
 are add-only. See the [C ABI contract](crates/axiom-capi/ABI.md) and
@@ -94,6 +94,7 @@ Vulnerability reporting: [SECURITY.md](SECURITY.md).
 |---|---|---|
 | Rust | `axiom_runtime::Runtime` | Native Rust services, custom agents, and CLI tools |
 | Node / TypeScript | `AgentRuntime`, `Session`, async event iterators (`@axiom-native/agent`) | Node services, CLI tools, and sandboxed Electron apps |
+| Python | `Runtime`, `AsyncRuntime`, controlled sessions (`axiom-agent`) | Python services, scripts, and CLI tools |
 | C++17 | `axiom::Runtime`, `axiom::Session`, `axiom::EventStream` | Native C++ hosts, CMake projects, and headless processes |
 | C ABI | `libaxiom` + `include/axiom/axiom.h` | C and other language runtimes via FFI |
 | Qt6 kit | `AxiomClient` with queued signals and thread-pool tool execution | Qt desktop applications |
@@ -130,9 +131,19 @@ npm install @axiom-native/agent
 See [Node bindings README](bindings/axiom-napi/README.md) for the platform
 package layout and the Electron sandbox rules.
 
+Python hosts install the platform wheel attached to each GitHub Release
+(the wheel bundles the native library; Python >= 3.11):
+
+```sh
+pip install axiom_agent-<version>-py3-none-<platform>.whl
+```
+
+See [Python binding README](bindings/axiom-python/README.md) for the sync and
+asyncio APIs.
+
 From there, construct a runtime in the backend, register providers and tools, create a session, submit a
 turn, and consume the session's event stream. The [embedding guide](docs/embedding.md) covers complete
-integration flows for every language binding (Rust, Node/TypeScript, C++17, C ABI), the CLI host
+integration flows for every language binding (Rust, Node/TypeScript, Python, C++17, C ABI), the CLI host
 recipes, and the GUI integration kits (Qt, Electron, Tauri v2), including tool backfill, provider
 bridges, child streams, and shutdown ordering.
 
@@ -149,7 +160,7 @@ bridges, child streams, and shutdown ordering.
 - [Configuration schema](schema/config.v2.json) — runtime, provider, session, and profile configuration (frozen v1 files remain packaged for reference)
 - [Event schema](schema/events.v2.json) — wire event envelope and payload definitions
 - [C ABI contract](crates/axiom-capi/ABI.md) — stable cross-language boundary and versioning rules
-- [Examples](examples/) — Rust CLI, Node CLI, Electron, Tauri, and Qt host applications
+- [Examples](examples/) — Rust CLI, Node CLI, Python CLI, Electron, Tauri, and Qt host applications
 - [Changelog](CHANGELOG.md) — release history and compatibility notes
 
 ## License

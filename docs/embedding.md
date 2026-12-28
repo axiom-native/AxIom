@@ -18,6 +18,7 @@ driving the language binding directly.
 |---|---|---|
 | Rust | `axiom_runtime::Runtime`, `Session`, `EventStream`, `ControlledSession` | [Quickstart](#quickstart-built-in-providers-and-handler-tools), [Rust embedding](#rust-embedding) (bridge, for tests), [CLI hosts](#cli-hosts), [Controlled sessions](#controlled-sessions-approvals-and-outcome-style-runs), [Qt kit](#qt6-c-kit) |
 | TypeScript / JavaScript | npm `@axiom-native/agent`: `AgentRuntime`, `Session`, `ControlledSession`, async event iterators | [Quickstart](#quickstart-built-in-providers-and-handler-tools), [Node and TypeScript](#node-and-typescript) (Node CLI recipe), [Electron kit](#electron-node-typescript-kit), [Tauri kit](#tauri-v2-rust-kit) |
+| Python | `axiom_agent`: `Runtime`, `AsyncRuntime`, `ControlledSession`, `AsyncControlledSession` | [Quickstart](#quickstart-built-in-providers-and-handler-tools), [Python](#python) (services, scripts, CLI tools) |
 | C++17 | `axiom::Runtime`, `axiom::Session`, `axiom::EventStream`, `axiom::Result<T>` over the C ABI | [C ABI and C++](#c-abi-and-c) (headless), [Qt kit](#qt6-c-kit) |
 | C ABI | `axiom_runtime_create`, `axiom_session_*`, `axiom_stream_*`, `axiom_tool_*`, `axiom_hook_*`, `axiom_action_*`, `axiom_provider_*` | [C ABI and C++](#c-abi-and-c); any language via FFI, including the Qt kit |
 
@@ -191,10 +192,10 @@ every binding) trims the oldest complete committed turns from requests only; see
 
 ## Controlled sessions (approvals and outcome-style runs)
 
-All three primary bindings offer a *controlled session*: a wrapper that owns the session's single
-event subscription, answers approvals in one place, auto-subscribes subagent child streams, and
-resolves `run(input)` with the terminal outcome (`completed` / `failed` / `cancelled`) instead of
-requiring the host to watch for terminal events.
+The Rust, Node, and Python bindings offer a *controlled session*: a wrapper that owns the session's
+single event subscription, answers approvals in one place, auto-subscribes subagent child streams,
+and resolves `run(input)` with the terminal outcome (`completed` / `failed` / `cancelled`) instead
+of requiring the host to watch for terminal events.
 
 **Rust** — `runtime.controlled_session(config, options)` returns a `ControlledSession`:
 
@@ -294,17 +295,23 @@ after close has drained waiters. Public signatures are unchanged.
 
 A CLI host is the simplest embedding: one process, stdin/stdout, no GUI framework. The runtime owns
 its Tokio worker pool on a manager thread, so a CLI main thread drives it directly — the Rust binding
-through the synchronous `EventStream::poll` (a condition-variable wait, no host async runtime) and
-the Node binding through the `session.events()` async iterator. Two runnable examples ship in the
-repository:
+through the synchronous `EventStream::poll` (a condition-variable wait, no host async runtime), the
+Node binding through the `session.events()` async iterator, and the Python binding through
+`EventStream.poll` / `next_batch` (sync) or the `asyncio` event iterator. Three runnable examples
+ship in the repository:
 
 - [examples/cli/](../examples/cli/) — Rust CLI: clap flags, bridge-scripted model, `[y/N]` tool
   approval on stdin, Ctrl+C cancellation. Run with
   `cargo run --manifest-path examples/cli/Cargo.toml -- --turn "回显 AxIom"`.
 - [examples/node-cli/](../examples/node-cli/) — Node CLI (plain ESM, no framework): same flow over
   the npm package. Run with `npm --prefix examples/node-cli install && npm --prefix examples/node-cli start`.
+- [examples/python-cli/](../examples/python-cli/) — Python CLI pair (`sync_cli.py` and
+  `async_cli.py`): same scripted bridge, approval, and cancellation flow over the Python wheel. CI
+  installs the wheel, copies both scripts to a temporary directory, and runs `sync_cli.py --yes` /
+  `async_cli.py --yes` (expecting `provider_requests=2` and `final=AxIom`) plus
+  `--approval-delay-ms=1000 --cancel-after-ms=50` (expecting one `terminal=turn.cancelled`).
 
-The three patterns every CLI agent needs, as implemented by both examples:
+The three patterns every CLI agent needs, as implemented by all three examples:
 
 **Sync-pull event loop (Rust).** Submit, then poll in a loop; the 50 ms timeout keeps Ctrl+C
 responsive between batches:
@@ -352,7 +359,7 @@ await runtime.completeTool(event.data.invocation_id, output);
 crate on the Rust side, `process.on('SIGINT', ...)` in Node); the turn drains to its single
 terminal event — the contract guarantees exactly one `turn.completed`, `turn.failed`, or
 `turn.cancelled` per accepted turn — and the loop resumes. A backfill racing the cancellation
-legitimately observes `not_found`; treat it as success and let the terminal event decide. Both
+legitimately observes `not_found`; treat it as success and let the terminal event decide. All three
 examples also expose `--cancel-after-ms <n>`/`--cancel-after-ms=<n>`, which cancels the turn from a
 timer while an approval is pending so the drain can be asserted without a keyboard (CI-friendly).
 
@@ -481,6 +488,152 @@ await session.close();
 For a headless Node CLI host (no Electron), see [CLI hosts](#cli-hosts) and the runnable
 [examples/node-cli/](../examples/node-cli/). Electron-specific sandbox, preload, and packaging
 rules live under [GUI integration kits](#gui-integration-kits).
+
+## Python
+
+Build and test the binding (Python >= 3.11; `build_wheel.py` runs the Cargo release build for the C
+ABI library first):
+
+```sh
+ruff check bindings/axiom-python examples/python-cli
+mypy --strict bindings/axiom-python/src
+python bindings/axiom-python/scripts/build_wheel.py
+python -m unittest discover -s bindings/axiom-python/tests -p 'test_*.py'
+```
+
+`node scripts/parity.mjs` drives the Python parity lane alongside Rust, Node, and C++. Source-tree
+tests locate `build/sdk/stage` automatically; `AXIOM_LIBRARY_PATH` overrides the packaged
+`axiom_agent/_lib` native library. The wheel and API guide live in
+[bindings/axiom-python/README.md](../bindings/axiom-python/README.md).
+
+Python API (illustrative provider bridge loop; sync `Runtime` / `Session` / `EventStream.poll`):
+
+```python
+import time
+
+from axiom_agent import AxiomError, Runtime
+
+
+def emit_with_retry(rt, request_id, chunk):
+    while True:
+        try:
+            rt.provider_emit(request_id, chunk)
+            return
+        except AxiomError as exc:
+            # A full bridge queue raises invalid_state / provider_queue_full:
+            # yield (for example sleep briefly), then resend the same chunk.
+            if exc.code == "invalid_state" and exc.message == "provider_queue_full":
+                time.sleep(0.001)
+                continue
+            raise
+
+
+with Runtime({}) as rt:
+    rt.register_provider_bridge({"id": "script"})
+    rt.register_host_tool(
+        {
+            "name": "echo",
+            "description": "Echo the provided text",
+            "parameters": {
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"],
+                "additionalProperties": False,
+            },
+        }
+    )
+    session = rt.create_session(
+        {"profile": {"provider_id": "script", "model": "fixture", "tools": ["echo"]}}
+    )
+    stream = session.events(0)  # single consumer per session
+    turn_id = session.submit({"text": "echo me"})
+    done = False
+    try:
+        while not done:
+            batch = stream.poll(50)
+            if batch is None:
+                continue
+            for event in batch:
+                if event["type"] == "provider.request":
+                    rid = int(event["data"]["request_id"])
+                    emit_with_retry(rt, rid, {"type": "text_delta", "delta": "AxIom"})
+                    emit_with_retry(
+                        rt, rid, {"type": "usage", "usage": {"input_tokens": 1, "output_tokens": 1}}
+                    )
+                    emit_with_retry(rt, rid, {"type": "finish", "reason": "stop"})
+                    rt.provider_complete(rid)
+                elif event["type"] == "tool.invocation_requested":
+                    # Manual host-tool path registered with register_host_tool(spec):
+                    rt.complete_tool(
+                        event["data"]["invocation_id"], {"is_error": False, "result": "ok"}
+                    )
+                elif event["type"] in ("turn.completed", "turn.failed", "turn.cancelled"):
+                    done = True
+                    break
+    finally:
+        stream.close()
+```
+
+Async equivalent (`AsyncRuntime` / `AsyncSession` / `AsyncEventStream`):
+
+```python
+from axiom_agent import AsyncRuntime
+
+async with AsyncRuntime({}) as rt:
+    await rt.register_provider_bridge({"id": "script"})
+    session = await rt.create_session(
+        {"profile": {"provider_id": "script", "model": "fixture", "tools": []}}
+    )
+    stream = session.events(0)
+    await session.submit({"text": "echo me"})
+    try:
+        async for event in stream:  # only one __anext__ may be in flight
+            if event["type"] == "provider.request":
+                rid = int(event["data"]["request_id"])
+                await rt.provider_emit(rid, {"type": "text_delta", "delta": "AxIom"})
+                await rt.provider_emit(rid, {"type": "finish", "reason": "stop"})
+                await rt.provider_complete(rid)
+            if event["type"] in ("turn.completed", "turn.failed", "turn.cancelled"):
+                break
+    finally:
+        await stream.aclose()
+```
+
+- Tools: `register_tool(spec, handler)` dispatches synchronous handlers (`register_tool` on
+  `AsyncRuntime` requires an `async def` handler) on the runtime's bounded 4-worker executor shared
+  with approvals; `register_host_tool(spec)` is the manual path answered with
+  `complete_tool(invocation_id, {"is_error": False, "result": ...})` on `tool.invocation_requested`.
+  Handler failures become failed `ToolOutput`s (`internal`). `ctx.progress(delta)` may raise
+  `invalid_state` / `tool_progress_queue_full`; yield and resend the same delta. `ctx.cancelled` is a
+  `threading.Event` (sync) or `asyncio.Event` (async).
+- Controlled sessions: `rt.create_controlled_session(config, ControlOptions(approval=...,
+  auto_allow=("read",)))` and the async `await rt.create_controlled_session(config,
+  AsyncControlOptions(...))` pump the session (and child streams), run handler tools and approvals,
+  and resolve `run(input)` with a `TurnOutcome` (`status` is `completed` / `failed` / `cancelled`);
+  `on_event(listener)` returns an unsubscribe callable. `close()` / `await close()` (or the context
+  manager) stops the pumps and settles pending runs as `cancelled`:
+
+```python
+with rt.create_controlled_session(
+    {"profile": {"provider_id": "script", "model": "fixture", "tools": ["write_note"]}},
+    ControlOptions(approval=lambda request: ask_user(request), auto_allow=("read",)),
+) as session:
+    unsubscribe = session.on_event(lambda event: render(event))
+    outcome = session.run({"text": "save my note"})
+    unsubscribe()
+```
+
+- Streams: `EventStream` is single-consumer — a second consumer on the same session raises
+  `invalid_state`; `stream.close()` / `await stream.aclose()` releases the cursor. On
+  `AsyncEventStream` only one `__anext__` may be in flight at a time; a cancelled waiter (for example
+  from `asyncio.wait_for`) releases its claim so the next `__anext__` resumes polling.
+- Shutdown: close streams (`stream.close()` / `await stream.aclose()`), then call `rt.shutdown()` or
+  `await rt.shutdown()` (or use `with Runtime({}) as rt:` / `async with AsyncRuntime({}) as rt:`).
+  `AsyncRuntime` is bound to the first active event loop that uses it; using it from another loop
+  raises `invalid_state`.
+
+For a headless Python CLI host, see [CLI hosts](#cli-hosts) and the runnable
+[examples/python-cli/](../examples/python-cli/) (`sync_cli.py`, `async_cli.py`).
 
 ## C ABI and C++
 
