@@ -8,6 +8,7 @@ import threading
 import time
 import unittest
 from typing import Any
+from unittest import mock
 
 import helpers
 from axiom_agent import (
@@ -16,6 +17,7 @@ from axiom_agent import (
     ControlledSession,
     Runtime,
 )
+from axiom_agent import _native as native
 from helpers import ECHO_SPEC, emit_with_retry
 
 _BROAD_ERRORS = (BaseException,)
@@ -706,6 +708,58 @@ class SyncHandlerTestCase(unittest.TestCase):
         self.assertTrue(finished.wait(3.0))
         self.assertEqual(script.errors, [])
 
+    def test_register_tool_installs_handler_before_native_call(self) -> None:
+        rt = self._runtime()
+
+        def handler(arguments: dict[str, Any], context: Any) -> Any:
+            _ = (arguments, context)
+            return arguments["text"]
+
+        seen: list[Any] = []
+        real = native.register_tool
+
+        def spy(lib: Any, runtime: Any, spec_json: bytes) -> None:
+            seen.append(rt._core.get_handler("echo"))
+            real(lib, runtime, spec_json)
+
+        with mock.patch.object(native, "register_tool", spy):
+            rt.register_tool(ECHO_SPEC, handler)
+        self.assertEqual(seen, [handler])
+
+    def test_register_tool_restores_handler_on_native_failure(self) -> None:
+        rt = self._runtime()
+
+        def first(arguments: dict[str, Any], context: Any) -> Any:
+            _ = (arguments, context)
+            return "first"
+
+        def second(arguments: dict[str, Any], context: Any) -> Any:
+            _ = (arguments, context)
+            return "second"
+
+        rt.register_tool(ECHO_SPEC, first)
+        with self.assertRaises(AxiomError) as ctx:
+            rt.register_tool(ECHO_SPEC, second)
+        self.assertEqual(ctx.exception.code, "invalid_argument")
+        self.assertIs(rt._core.get_handler("echo"), first)
+
+    def test_register_action_restores_handler_on_native_failure(self) -> None:
+        rt = self._runtime()
+
+        def first(arguments: dict[str, Any], context: Any) -> Any:
+            _ = (arguments, context)
+            return "first"
+
+        def second(arguments: dict[str, Any], context: Any) -> Any:
+            _ = (arguments, context)
+            return "second"
+
+        rt.register_tool(ECHO_SPEC, first)
+        with self.assertRaises(AxiomError) as ctx:
+            rt.register_action({"tool": ECHO_SPEC, "risk": "read"}, second)
+        self.assertEqual(ctx.exception.code, "invalid_argument")
+        self.assertIs(rt._core.get_handler("echo"), first)
+
 
 class AsyncHandlerTestCase(unittest.IsolatedAsyncioTestCase):
     @classmethod
@@ -1138,6 +1192,33 @@ class AsyncHandlerTestCase(unittest.IsolatedAsyncioTestCase):
             gate.set()
         await asyncio.wait_for(shutdown_task, 5.0)
         self.assertEqual(script.errors, [])
+
+    async def test_async_register_tool_sets_handler_before_native_call(
+        self,
+    ) -> None:
+        rt = await self._runtime()
+
+        async def handler(arguments: dict[str, Any], context: Any) -> Any:
+            _ = (arguments, context)
+            return arguments["text"]
+
+        entered = threading.Event()
+        release = threading.Event()
+        real = native.register_tool
+
+        def spy(lib: Any, runtime: Any, spec_json: bytes) -> None:
+            entered.set()
+            release.wait(5.0)
+            real(lib, runtime, spec_json)
+
+        with mock.patch.object(native, "register_tool", spy):
+            task = asyncio.create_task(rt.register_tool(ECHO_SPEC, handler))
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 5.0))
+                self.assertIs(rt._core.get_handler("echo"), handler)
+            finally:
+                release.set()
+                await task
 
 
 if __name__ == "__main__":

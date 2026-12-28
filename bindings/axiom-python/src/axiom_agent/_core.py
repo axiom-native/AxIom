@@ -78,6 +78,16 @@ def _invalid_state(message: str) -> AxiomError:
     return AxiomError("invalid_state", message)
 
 
+def lookup_name(container: Any, *path: str) -> str | None:
+    """Return a non-empty string at a nested dict path, else None."""
+    current: Any = container
+    for key in path:
+        if not isinstance(current, dict):
+            return None
+        current = current.get(key)
+    return current if isinstance(current, str) and current else None
+
+
 class _RuntimeCore:
     """Owns the native runtime handle, active-call accounting, and teardown."""
 
@@ -497,6 +507,20 @@ class _RuntimeCore:
         with self._active_call(permit) as ptr:
             native.register_tool(self._lib, ptr, spec_json)
 
+    def register_tool_with_handler(
+        self,
+        spec_json: bytes,
+        name: str,
+        handler: Callable[..., Any] | None,
+    ) -> None:
+        previous = self._handlers.swap(name, handler)
+        try:
+            with self._active_call() as ptr:
+                native.register_tool(self._lib, ptr, spec_json)
+        except BaseException:
+            self._handlers.restore(name, previous)
+            raise
+
     def unregister_tool(
         self,
         name: bytes,
@@ -561,6 +585,20 @@ class _RuntimeCore:
     ) -> None:
         with self._active_call(permit) as ptr:
             native.register_action(self._lib, ptr, action_json)
+
+    def register_action_with_handler(
+        self,
+        action_json: bytes,
+        name: str,
+        handler: Callable[..., Any] | None,
+    ) -> None:
+        previous = self._handlers.swap(name, handler)
+        try:
+            with self._active_call() as ptr:
+                native.register_action(self._lib, ptr, action_json)
+        except BaseException:
+            self._handlers.restore(name, previous)
+            raise
 
     def unregister_action(
         self,
