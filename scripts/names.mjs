@@ -7,6 +7,10 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const namesFile = path.join(root, 'release/names.json');
 const names = JSON.parse(fs.readFileSync(namesFile, 'utf8'));
 const checkOnly = process.argv.includes('--check');
+// Local CI/staging rehearsals never publish; an unavailable PyPI name is reported
+// as an external-publication blocker instead of failing the local build. The
+// strict `--check` used by publish.mjs still exits non-zero on conflicts.
+const rehearsal = process.argv.includes('--rehearsal');
 
 async function npmStatus(name) {
   try {
@@ -61,6 +65,28 @@ async function crateStatus(name) {
   }
 }
 
+async function pypiStatus(name) {
+  try {
+    const res = await fetch(`https://pypi.org/pypi/${encodeURIComponent(name)}/json`, {
+      method: 'GET',
+      headers: { 'user-agent': 'axiom-names-preflight/0.0.1' },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (res.status === 404) return 'available';
+    if (res.status === 200) {
+      try {
+        const info = await res.json();
+        const latest = info && info.info && info.info.version;
+        if (latest === workspaceVersion()) return 'published-by-us';
+      } catch { /* fall through to conflict */ }
+      return 'conflict';
+    }
+    return `unknown(http ${res.status})`;
+  } catch (err) {
+    return `unknown(${err && err.message ? err.message : 'network error'})`;
+  }
+}
+
 function workspaceVersion() {
   const text = fs.readFileSync(path.join(root, 'Cargo.toml'), 'utf8');
   const m = /\[workspace\.package\][\s\S]*?\bversion\s*=\s*"([^"]+)"/.exec(text);
@@ -71,6 +97,7 @@ function workspaceVersion() {
 async function main() {
   const report = [];
   let blocked = false;
+  const externalBlockers = [];
   const scopeVerified = Boolean(names.scopeAuthorization && names.scopeAuthorization.verified);
 
   for (const candidate of names.candidates.npm.main) {
@@ -95,6 +122,20 @@ async function main() {
     if (status === 'conflict' || status.startsWith('unknown')) blocked = true;
     report.push({ registry: 'crates.io', name: crate, status, role: 'selected' });
   }
+  for (const candidate of names.candidates.python) {
+    const status = await pypiStatus(candidate);
+    const unavailable = status === 'conflict' || status.startsWith('unknown');
+    if (unavailable) {
+      externalBlockers.push(`pypi ${candidate}: ${status}`);
+      if (!rehearsal) blocked = true;
+    }
+    report.push({
+      registry: 'pypi',
+      name: candidate,
+      status,
+      role: candidate === names.python.distribution ? 'selected' : 'candidate',
+    });
+  }
   const publishedByUs = report.filter((r) => r.status === 'published-by-us').length;
 
   console.log(`AxIom name preflight (${checkOnly ? 'check' : 'report'})`);
@@ -104,6 +145,8 @@ async function main() {
   console.log(`selected npm family: ${names.npm.main} (${names.selection.mode})`);
   console.log(`selected platform packages: ${JSON.stringify(names.npm.platformPackages)}`);
   console.log(`selected crates: ${JSON.stringify(names.crates)}`);
+  console.log(`selected python distribution: ${names.python.distribution} (import ${names.python.import})`);
+  console.log(`selected python wheel tags: ${JSON.stringify(names.python.wheelTags)}`);
   for (const line of report) {
     console.log(`${line.registry.padEnd(9)} ${line.name.padEnd(40)} ${line.status.padEnd(28)} ${line.role}`);
   }
@@ -112,6 +155,12 @@ async function main() {
   }
   if (publishedByUs > 0) {
     console.log(`NOTE: ${publishedByUs} name(s) already publish this workspace version (published-by-us); re-publishing that version is a no-op.`);
+  }
+  if (externalBlockers.length > 0) {
+    console.log(`NOTE: external publication blocked for: ${externalBlockers.join('; ')}`);
+    if (rehearsal) {
+      console.log('NOTE: rehearsal mode keeps the local build/import names unchanged; publish.mjs still requires a strict preflight pass.');
+    }
   }
   if (blocked) {
     console.error('Preflight blocked: at least one selected or candidate name is taken or its status is unknown.');

@@ -1,5 +1,5 @@
 // Explicitly-authorized publication of staged artifacts. Never run by default.
-// Requires env: CARGO_REGISTRY_TOKEN, NPM_TOKEN, GH_TOKEN, matching tag, verified npm scope,
+// Requires env: CARGO_REGISTRY_TOKEN, NPM_TOKEN, PYPI_TOKEN, GH_TOKEN, matching tag, verified npm scope,
 // and a merged dist/ produced by scripts/release.mjs --stage and checked by --verify.
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -8,6 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { npmCommand } from './lib/npm.mjs';
 import { withTemporaryNpmUserConfig } from './lib/npm-auth.mjs';
+import { pythonExecutable } from './lib/python.mjs';
 import { readTarGz } from './lib/archive.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -93,7 +94,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function main() {
   if (process.env.AXIOM_PUBLISH_AUTHORIZED !== 'true') fail('AXIOM_PUBLISH_AUTHORIZED is not true');
-  for (const key of ['CARGO_REGISTRY_TOKEN', 'NPM_TOKEN', 'GH_TOKEN']) if (!process.env[key]) fail(`missing ${key}`);
+  for (const key of ['CARGO_REGISTRY_TOKEN', 'NPM_TOKEN', 'PYPI_TOKEN', 'GH_TOKEN']) if (!process.env[key]) fail(`missing ${key}`);
   return withTemporaryNpmUserConfig(process.env.NPM_TOKEN, async (userconfigPath) => {
     const v = version();
     if (process.env.GITHUB_REF_NAME && process.env.GITHUB_REF_NAME !== `v${v}`) fail(`tag ${process.env.GITHUB_REF_NAME} != v${v}`);
@@ -165,6 +166,43 @@ async function main() {
     if (platformFiles.length !== platformPkgs.length) fail('merged dist must contain every declared npm platform tarball before publication');
     for (const file of platformFiles) await publishNpm(file);
     await publishNpm(path.join(dist, `${mangle(names.npm.main)}-${v}.tgz`));
+
+    // PyPI: every platform wheel must be present, and an existing release may only be skipped
+    // when each published file's checksum matches ours; partial or differing releases abort.
+    const pyDist = names.python.distribution;
+    const wheelFiles = Object.values(names.python.wheelTags).map((tag) => {
+      const file = path.join(dist, `${names.python.import}-${v}-py3-none-${tag}.whl`);
+      if (!fs.existsSync(file)) fail(`merged dist missing Python wheel ${path.basename(file)}`);
+      return file;
+    });
+    const pypi = await fetchJson(`https://pypi.org/pypi/${pyDist}/${v}/json`);
+    if (pypi.status !== 200 && pypi.status !== 404) fail(`PyPI preflight for ${pyDist}@${v} returned ${pypi.status}`);
+    const publishedFiles = new Map();
+    if (pypi.status === 200) {
+      for (const entry of (pypi.body && pypi.body.urls) || []) {
+        if (entry && entry.filename && entry.digests && entry.digests.sha256) {
+          publishedFiles.set(entry.filename, entry.digests.sha256);
+        }
+      }
+    }
+    for (const file of wheelFiles) {
+      const name = path.basename(file);
+      const localHash = sha256(file);
+      if (pypi.status === 200) {
+        if (!publishedFiles.has(name)) {
+          fail(`PyPI ${pyDist}@${v} exists but is missing ${name}; refusing a partial release`);
+        }
+        if (publishedFiles.get(name) === localHash) {
+          console.log(`${name} already published (checksum matches), skipping`);
+          continue;
+        }
+        fail(`PyPI ${name} already published with a different checksum`);
+      }
+      run(pythonExecutable(), ['-m', 'twine', 'upload', '--non-interactive', file], {
+        env: { ...process.env, TWINE_USERNAME: '__token__', TWINE_PASSWORD: process.env.PYPI_TOKEN },
+      });
+      console.log(`published Python wheel ${name}`);
+    }
 
     // Release assets must be files: dist also holds the examples/ and schema/ directories,
     // which gh cannot upload. SHA256SUMS goes last so it covers the full asset list.

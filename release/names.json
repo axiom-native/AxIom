@@ -19,6 +19,9 @@
       "axiom-agent-runtime",
       "axiom-agent-capi",
       "axiom-agent-tauri"
+    ],
+    "python": [
+      "axiom-agent"
     ]
   },
   "scopeAuthorization": {
@@ -40,6 +43,15 @@
     "axiom-runtime": "axiom-agent-runtime",
     "axiom-capi": "axiom-agent-capi",
     "axiom-tauri": "axiom-agent-tauri"
+  },
+  "python": {
+    "distribution": "axiom-agent",
+    "import": "axiom_agent",
+    "wheelTags": {
+      "win32-x64-msvc": "win_amd64",
+      "darwin-arm64": "macosx_11_0_arm64",
+      "linux-x64-gnu": "manylinux_2_35_x86_64"
+    }
   },
   "selection": {
     "mode": "scoped-family-axiom-native",

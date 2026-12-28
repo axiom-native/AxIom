@@ -87,7 +87,7 @@ for (const stage of stages) {
   if (manifests.length === 0) fail(`${stage}: no staging manifest found`);
   for (const manifestFile of manifests) {
     const manifest = JSON.parse(fs.readFileSync(path.join(stageDist, manifestFile), 'utf8'));
-    for (const rel of [manifestFile, manifest.sdkArchive, manifest.npmPlatformTarball].filter(Boolean)) {
+    for (const rel of [manifestFile, manifest.sdkArchive, manifest.npmPlatformTarball, manifest.pythonWheel].filter(Boolean)) {
       copyFile(path.join(stageDist, rel), path.join(distDir, rel));
     }
   }
