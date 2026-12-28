@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import sys
 import time
@@ -10,9 +11,10 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SRC_DIR = REPO_ROOT / "bindings" / "axiom-python" / "src"
-if str(SRC_DIR) not in sys.path:
+if importlib.util.find_spec("axiom_agent") is None and str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+import axiom_agent
 from axiom_agent import AxiomError
 
 ECHO_PARAMETERS: dict[str, Any] = {
@@ -42,8 +44,11 @@ def default_native_library() -> Path | None:
 
 
 def ensure_native_library_env() -> None:
-    """Point AXIOM_LIBRARY_PATH at the local stage build when not already set."""
+    """Point AXIOM_LIBRARY_PATH at the local stage build for source-tree tests."""
     if os.environ.get("AXIOM_LIBRARY_PATH"):
+        return
+    package_file = getattr(axiom_agent, "__file__", None)
+    if package_file is None or not Path(package_file).resolve().is_relative_to(SRC_DIR):
         return
     candidate = default_native_library()
     if candidate is not None:

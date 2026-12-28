@@ -46,10 +46,69 @@ commands:
             echo 'export Qt6_DIR="$HOME/Qt/6.8.3/macos/lib/cmake/Qt6"' >> "$BASH_ENV"
             echo 'export PATH="$HOME/Qt/6.8.3/macos/bin:$PATH"' >> "$BASH_ENV"
       - run:
+          name: Install Python 3.11 and packaging tools
+          command: |
+            export HOMEBREW_NO_AUTO_UPDATE=1
+            if [ ! -x /opt/homebrew/opt/python@3.11/bin/python3.11 ]; then
+              brew install python@3.11
+            fi
+            if [ ! -x "$HOME/axiom-py311/bin/python" ]; then
+              /opt/homebrew/opt/python@3.11/bin/python3.11 -m venv "$HOME/axiom-py311"
+              "$HOME/axiom-py311/bin/python" -m pip install --quiet --upgrade 'setuptools>=75' wheel build ruff mypy
+            fi
+            echo 'export PATH="$HOME/axiom-py311/bin:$PATH"' >> "$BASH_ENV"
+            echo 'export AXIOM_PYTHON="$HOME/axiom-py311/bin/python"' >> "$BASH_ENV"
+      - run:
           name: Install cbindgen
           command: |
             source "$HOME/.cargo/env"
             cargo install cbindgen --locked
+  python-wheel-smoke:
+    description: Build the platform wheel and exercise it in an isolated venv outside the checkout
+    steps:
+      - run:
+          name: Python static checks, wheel, and isolated consumer smoke
+          command: |
+            source "$HOME/.cargo/env"
+            ruff check bindings/axiom-python examples/python-cli
+            mypy --strict bindings/axiom-python/src
+            "$AXIOM_PYTHON" bindings/axiom-python/scripts/build_wheel.py
+            rm -rf build/python-wheel-venv
+            "$AXIOM_PYTHON" -m venv build/python-wheel-venv
+            VENV_PY="$PWD/build/python-wheel-venv/bin/python"
+            "$VENV_PY" -m pip install --no-index --find-links bindings/axiom-python/dist axiom-agent
+            unset PYTHONPATH AXIOM_LIBRARY_PATH
+            "$VENV_PY" -c 'import sys; from pathlib import Path; import axiom_agent; import axiom_agent._native as native; root=Path(sys.prefix).resolve(); assert Path(axiom_agent.__file__).resolve().is_relative_to(root); assert Path(native.load_library()._name).resolve().is_relative_to(root)'
+            SMOKE_DIR="$(mktemp -d)"
+            trap 'rm -rf "$SMOKE_DIR"' EXIT
+            cp examples/python-cli/sync_cli.py examples/python-cli/async_cli.py "$SMOKE_DIR/"
+            (
+              cd "$SMOKE_DIR"
+              "$VENV_PY" sync_cli.py --yes | tr -d '\r' > sync-yes.out
+              grep -qx 'provider_requests=2' sync-yes.out
+              grep -qx 'final=AxIom' sync-yes.out
+              "$VENV_PY" async_cli.py --yes | tr -d '\r' > async-yes.out
+              grep -qx 'provider_requests=2' async-yes.out
+              grep -qx 'final=AxIom' async-yes.out
+              "$VENV_PY" sync_cli.py --approval-delay-ms=1000 --cancel-after-ms=50 | tr -d '\r' > sync-cancel.out
+              test "$(grep -c '^terminal=turn.cancelled$' sync-cancel.out)" = 1
+              ! grep -Eq 'terminal=turn\.(completed|failed)' sync-cancel.out
+              "$VENV_PY" async_cli.py --approval-delay-ms=1000 --cancel-after-ms=50 | tr -d '\r' > async-cancel.out
+              test "$(grep -c '^terminal=turn.cancelled$' async-cancel.out)" = 1
+              ! grep -Eq 'terminal=turn\.(completed|failed)' async-cancel.out
+            )
+  python-tests-parity:
+    description: Run Python unit tests and four-language parity with the isolated venv interpreter
+    steps:
+      - run:
+          name: Python unit tests and cross-language parity
+          command: |
+            source "$HOME/.cargo/env"
+            VENV_PY="$PWD/build/python-wheel-venv/bin/python"
+            unset PYTHONPATH AXIOM_LIBRARY_PATH
+            export AXIOM_PYTHON="$VENV_PY"
+            "$VENV_PY" -m unittest discover -s bindings/axiom-python/tests -p 'test_*.py'
+            node scripts/parity.mjs
 
 jobs:
   macos-acceptance:
@@ -111,6 +170,8 @@ jobs:
             npm --prefix bindings/axiom-napi ci
             npm --prefix bindings/axiom-napi run build
             npm --prefix bindings/axiom-napi test
+      - python-wheel-smoke
+      - python-tests-parity
       - save_cache:
           name: Save Qt 6.8.3 install
           key: v1-macos-qt-6.8.3
@@ -149,18 +210,19 @@ jobs:
             npm --prefix bindings/axiom-napi ci
             npm --prefix bindings/axiom-napi run build
             npm --prefix bindings/axiom-napi test
+      - python-wheel-smoke
       - run:
           name: Stage release artifacts (no publishing)
           command: |
             source "$HOME/.cargo/env"
             node scripts/release.mjs --stage
       - run:
-          name: Generate raw parity outputs for verification
+          name: Build CMake SDK and raw parity outputs for verification
           command: |
             source "$HOME/.cargo/env"
             cmake -S . -B build/sdk -G Ninja -DCMAKE_BUILD_TYPE=Release -DAXIOM_BUILD_QT=OFF
             cmake --build build/sdk
-            node scripts/parity.mjs
+      - python-tests-parity
       - run:
           name: Pack staged macos artifacts for transfer
           command: |

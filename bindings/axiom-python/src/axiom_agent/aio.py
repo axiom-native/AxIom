@@ -115,7 +115,8 @@ class AsyncEventStream:
             else:
                 pending = ("batch", task.result())
         with self._cond:
-            self._pending = pending
+            if self._state == "open":
+                self._pending = pending
             self._worker_active = False
             self._worker_task = None
             waiter = self._worker_waiter
@@ -195,10 +196,13 @@ class AsyncEventStream:
                 self._buffer.clear()
                 self._pending = _NO_PENDING
                 self._worker_task = None
+                waiter = self._worker_waiter
                 self._worker_waiter = None
                 self._state = "closed"
                 self._cond.notify_all()
             self._runtime._unregister_stream(self)
+            if waiter is not None and not waiter.done():
+                waiter.set_result(None)
 
     def _close_core(self) -> None:
         with self._cond:

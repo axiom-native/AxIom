@@ -232,6 +232,7 @@ class _AsyncDriver:
     async def drain(self) -> None:
         while self._tasks:
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
+            await asyncio.sleep(0)
 
 
 def _replay_sync(runtime: Runtime, session_id: int) -> list[dict[str, Any]]:

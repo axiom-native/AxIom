@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import importlib.util
 import os
 import platform
 import sys
@@ -12,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 _SRC_DIR = Path(__file__).resolve().parents[1] / "src"
-if str(_SRC_DIR) not in sys.path:
+if importlib.util.find_spec("axiom_agent") is None and str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
 import axiom_agent
