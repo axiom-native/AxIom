@@ -137,6 +137,28 @@ class HandlerRegistry:
         with self._lock:
             self._handlers.clear()
 
+    def swap(
+        self, name: str, handler: Callable[..., Any] | None
+    ) -> Callable[..., Any] | None:
+        """Replace (or delete when None) a handler; return the previous one."""
+        with self._lock:
+            previous = self._handlers.get(name)
+            if handler is None:
+                self._handlers.pop(name, None)
+            else:
+                self._handlers[name] = handler
+            return previous
+
+    def restore(
+        self, name: str, previous: Callable[..., Any] | None
+    ) -> None:
+        """Undo ``swap`` after a failed native registration."""
+        with self._lock:
+            if previous is None:
+                self._handlers.pop(name, None)
+            else:
+                self._handlers[name] = previous
+
 
 class SyncWorkItem:
     """Tagged unit queued on the synchronous executor."""

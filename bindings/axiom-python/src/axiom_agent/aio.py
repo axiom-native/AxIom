@@ -17,7 +17,7 @@ from types import TracebackType
 from typing import Any, Self, TypeVar, cast
 
 from . import _native as native
-from ._core import _RuntimeCore, _SessionCore, _StreamCore
+from ._core import _RuntimeCore, _SessionCore, _StreamCore, lookup_name
 from ._handlers import AsyncToolContext
 from .control import AsyncControlledSession, AsyncControlOptions
 from .errors import AxiomError
@@ -439,8 +439,13 @@ class AsyncRuntime:
                 "AsyncRuntime requires an async tool handler",
             )
         encoded = native.encode_json(spec)
-        await self._dispatch(self._core.register_tool, encoded)
-        self._core.set_handler(spec["name"], handler)
+        name = lookup_name(spec, "name")
+        if name is None:
+            await self._dispatch(self._core.register_tool, encoded)
+            return
+        await self._dispatch(
+            self._core.register_tool_with_handler, encoded, name, handler
+        )
 
     async def unregister_tool(self, name: str) -> None:
         encoded = native.encode_cstr(name, "name")
@@ -460,12 +465,13 @@ class AsyncRuntime:
                 "AsyncRuntime requires an async tool handler",
             )
         encoded = native.encode_json(action)
-        await self._dispatch(self._core.register_action, encoded)
-        name = action["tool"]["name"]
-        if handler is None:
-            self._core.delete_handler(name)
-        else:
-            self._core.set_handler(name, handler)
+        name = lookup_name(action, "tool", "name")
+        if name is None:
+            await self._dispatch(self._core.register_action, encoded)
+            return
+        await self._dispatch(
+            self._core.register_action_with_handler, encoded, name, handler
+        )
 
     async def unregister_action(self, name: str) -> None:
         encoded = native.encode_cstr(name, "name")
