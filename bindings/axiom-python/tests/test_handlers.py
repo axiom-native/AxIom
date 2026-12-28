@@ -521,6 +521,8 @@ class SyncHandlerTestCase(unittest.TestCase):
             terminal_event["data"]["final_message"]["content"][0]["text"],
             "recovered",
         )
+        self.assertEqual(rt._core._cancelled_invocations, {})
+        self.assertEqual(rt._core._cancelled_turns, set())
 
     def test_known_cancelled_invocation_does_not_start_handler(self) -> None:
         rt = self._runtime()
@@ -1019,6 +1021,8 @@ class AsyncHandlerTestCase(unittest.IsolatedAsyncioTestCase):
             terminal_event["data"]["final_message"]["content"][0]["text"],
             "recovered",
         )
+        self.assertEqual(rt._core._cancelled_invocations, {})
+        self.assertEqual(rt._core._cancelled_turns, set())
 
     async def test_async_handler_stream_cancel_revokes_pending_tool(self) -> None:
         rt = await self._runtime()

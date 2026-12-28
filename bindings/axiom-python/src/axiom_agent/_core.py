@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from typing import Any, TypeAlias, cast
 
@@ -104,7 +104,7 @@ class _RuntimeCore:
         self._cancel_cond = threading.Condition(threading.Lock())
         self._cancel_listeners: set[CancelListener] = set()
         self._cancelled_turns: set[tuple[int, int]] = set()
-        self._cancelled_invocations: set[int] = set()
+        self._cancelled_invocations: dict[int, int] = {}
         self._parents: dict[int, int] = {}
         self._children: dict[int, set[int]] = {}
         self._shutdown_cancelled = False
@@ -204,7 +204,9 @@ class _RuntimeCore:
         sid = native.validate_id(session_id, name="session_id")
         tid = native.validate_id(turn_id, name="turn_id")
         with self._cancel_cond:
-            self._cancelled_turns.add((sid, tid))
+            tracked = sid in self._parents
+            if tracked:
+                self._cancelled_turns.add((sid, tid))
             scope = self._descendants_locked(sid)
             listeners = list(self._cancel_listeners)
         self._notify_cancel_listeners(
@@ -213,10 +215,9 @@ class _RuntimeCore:
         try:
             with self._active_call(permit) as ptr:
                 native.cancel_turn(self._lib, ptr, sid, tid)
-        except AxiomError as exc:
-            if exc.code == "not_found":
-                with self._cancel_cond:
-                    self._cancelled_turns.discard((sid, tid))
+        except AxiomError:
+            with self._cancel_cond:
+                self._cancelled_turns.discard((sid, tid))
             raise
 
     def cancel_invocation(
@@ -229,7 +230,9 @@ class _RuntimeCore:
         sid = native.validate_id(session_id, name="session_id")
         iid = native.validate_id(invocation_id, name="invocation_id")
         with self._cancel_cond:
-            self._cancelled_invocations.add(iid)
+            tracked = sid in self._parents
+            if tracked:
+                self._cancelled_invocations[iid] = sid
             listeners = list(self._cancel_listeners)
         self._notify_cancel_listeners(
             listeners, sid, {sid}, 0, iid, False
@@ -237,10 +240,9 @@ class _RuntimeCore:
         try:
             with self._active_call(permit) as ptr:
                 native.cancel_invocation(self._lib, ptr, sid, iid)
-        except AxiomError as exc:
-            if exc.code == "not_found":
-                with self._cancel_cond:
-                    self._cancelled_invocations.discard(iid)
+        except AxiomError:
+            with self._cancel_cond:
+                self._cancelled_invocations.pop(iid, None)
             raise
 
     def _descendants_locked(self, session_id: int) -> set[int]:
@@ -301,15 +303,13 @@ class _RuntimeCore:
                 return True
             if (session_id, turn_id) in self._cancelled_turns:
                 return True
+            cancelled_sessions = {sid for sid, _tid in self._cancelled_turns}
             current = session_id
             visited: set[int] = set()
             while current in self._parents and current not in visited:
                 visited.add(current)
                 parent = self._parents[current]
-                if any(
-                    sid == parent
-                    for sid, _tid in self._cancelled_turns
-                ):
+                if parent in cancelled_sessions:
                     return True
                 current = parent
             return False
@@ -324,7 +324,22 @@ class _RuntimeCore:
 
     def clear_invocation_cancel(self, invocation_id: int) -> None:
         with self._cancel_cond:
-            self._cancelled_invocations.discard(invocation_id)
+            self._cancelled_invocations.pop(invocation_id, None)
+
+    def clear_session_cancellations(self, session_ids: Iterable[int]) -> None:
+        """Forget cancellation bookkeeping for sessions owned by a closed wrapper."""
+        ids = set(session_ids)
+        if not ids:
+            return
+        with self._cancel_cond:
+            self._cancelled_turns = {
+                entry for entry in self._cancelled_turns if entry[0] not in ids
+            }
+            self._cancelled_invocations = {
+                iid: sid
+                for iid, sid in self._cancelled_invocations.items()
+                if sid not in ids
+            }
 
     # -- handlers and executors --------------------------------------------
 

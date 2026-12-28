@@ -309,7 +309,11 @@ class _BaseControlled:
             return
         waiter = waiters.pop(turn_id, None)
         self._pending_turns.discard(turn_id)
-        self._runtime._core.clear_turn_cancel(self._session_id, turn_id)
+        event_session_id = event.get("session_id")
+        if isinstance(event_session_id, int) and not isinstance(
+            event_session_id, bool
+        ):
+            self._runtime._core.clear_turn_cancel(event_session_id, turn_id)
         if waiter is None:
             return
         event_type = event.get("type")
@@ -639,6 +643,17 @@ class ControlledSession(_BaseControlled):
             return
         if event_type == "tool.invocation_requested":
             self._dispatch_tool(event)
+            return
+        if event_type == "tool.completed":
+            data = event.get("data")
+            invocation_id = (
+                data.get("invocation_id") if isinstance(data, dict) else None
+            )
+            if isinstance(invocation_id, int) and not isinstance(
+                invocation_id, bool
+            ):
+                self._runtime._core.clear_invocation_cancel(invocation_id)
+            return
 
     def _subscribe_child(self, event: dict[str, Any]) -> None:
         data = event.get("data")
@@ -923,6 +938,9 @@ class ControlledSession(_BaseControlled):
             core.remove_cancel_listener(self._on_cancel)
             core.unregister_sync_controlled(self)
             self._clear_tokens()
+            with self._lock:
+                known_sessions = set(self._known_sessions)
+            core.clear_session_cancellations(known_sessions)
             if failure_error is not None:
                 outcome: TurnOutcome = {
                     "status": "failed",
@@ -1278,6 +1296,17 @@ class AsyncControlledSession(_BaseControlled):
             return
         if event_type == "tool.invocation_requested":
             await self._dispatch_tool_async(event)
+            return
+        if event_type == "tool.completed":
+            data = event.get("data")
+            invocation_id = (
+                data.get("invocation_id") if isinstance(data, dict) else None
+            )
+            if isinstance(invocation_id, int) and not isinstance(
+                invocation_id, bool
+            ):
+                self._runtime._core.clear_invocation_cancel(invocation_id)
+            return
 
     def _record_terminal_async(self, event: dict[str, Any]) -> None:
         turn_id = event.get("turn_id")
@@ -1285,7 +1314,11 @@ class AsyncControlledSession(_BaseControlled):
             return
         future = self._waiters.pop(turn_id, None)
         self._pending_turns.discard(turn_id)
-        self._runtime._core.clear_turn_cancel(self._session_id, turn_id)
+        event_session_id = event.get("session_id")
+        if isinstance(event_session_id, int) and not isinstance(
+            event_session_id, bool
+        ):
+            self._runtime._core.clear_turn_cancel(event_session_id, turn_id)
         if future is None or future.done():
             return
         event_type = event.get("type")
@@ -1595,6 +1628,9 @@ class AsyncControlledSession(_BaseControlled):
             core.remove_cancel_listener(self._on_cancel)
             core.unregister_async_controlled(self)
             self._clear_tokens()
+            with self._lock:
+                known_sessions = set(self._known_sessions)
+            core.clear_session_cancellations(known_sessions)
         except asyncio.CancelledError:
             raise
         except _ISOLATED_ERRORS as exc:
