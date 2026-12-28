@@ -200,6 +200,10 @@ jobs:
           AXIOM_PYTHON: python
         run: |
           . scripts/ci/git_bash_env.sh
+          # setup-python (Linux) switches the default interpreter after the smoke step,
+          # so the wheel-build dependencies must be present in THIS interpreter too.
+          python -m pip install 'setuptools>=75' wheel build
+          if [ "$RUNNER_OS" = "Linux" ]; then python -m pip install auditwheel; fi
           node scripts/release.mjs --stage
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.2
         with:
