@@ -13,6 +13,10 @@ crate version; error codes are add-only.
 - Rust controlled sessions now honor custom `auto_allow` lists and keep registered
   actions denied after wrapper close (`permission_denied`), including direct calls
   through the underlying session.
+- Tauri approval policy and approval channels are now scoped per window: one window's
+  `auto_allow` list or approval channel never applies to another window's requests, missing
+  per-window configuration fails closed, and window cleanup removes only that window's approval
+  state (unregistering the shared hook after the last window closes).
 
 ## [1.0.0] - 2026-12-25
 

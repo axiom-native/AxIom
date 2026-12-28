@@ -265,14 +265,19 @@ await session.close();
 - `axiom_run(sessionId, input)` resolves with the same outcome JSON as Node (`{status:
   'completed'|'failed'|'cancelled', reason, final_message, usage}` / `{status: 'failed', error}`);
   it settles with `{status: 'cancelled'}` when the session is deleted or the window cleaned up.
-- `axiom_ensure_approval_hook()` registers (idempotently) the single shared approval hook.
-  `axiom_register_action({action})` / `axiom_unregister_action(name)` register host tools plus
-  approval metadata. `axiom_set_auto_allow(risks)` sets the auto-allowed risks (default
-  `['read']`).
-- `axiom_set_approval_channel(onApproval)` installs a `Channel` receiving the approval
-  `hook.request` events; the frontend answers with the existing `axiom_hook_respond`. Without a
-  channel, gated calls that are not auto-allowed are denied `permission_denied` / `approval
-  required` and the turn continues. The backend auto-answers auto-allowed risks itself.
+- `axiom_ensure_approval_hook()` registers (idempotently) the single shared runtime approval
+  hook and initializes the calling window's approval state. `axiom_register_action({action})` /
+  `axiom_unregister_action(name)` register host tools plus approval metadata.
+  `axiom_set_auto_allow(risks)` sets the calling window's auto-allowed risks (default
+  `['read']` for each initialized window).
+- `axiom_set_approval_channel(onApproval)` installs a per-window `Channel` receiving the
+  approval `hook.request` events owned by that window; the frontend answers with the existing
+  `axiom_hook_respond`. Policy and channel are window-local: another window's auto-allow list or
+  channel never applies to this window's requests, and a missing window entry fails closed.
+  Without a channel, gated calls that are not auto-allowed for that window are denied
+  `permission_denied` / `approval required` and the turn continues. The backend auto-answers
+  auto-allowed risks itself. Window cleanup removes only that window's approval state and
+  unregisters the shared hook once the last configured window is gone.
 - Rust-side, `AgentState::set_child_sink_factory` opts into automatic child-session subscription:
   the factory receives `(window, parent_session, child_session)` and returns the sink for the
   child's events (child events never mirror into the parent stream — frozen decision #11).
