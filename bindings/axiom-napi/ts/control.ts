@@ -86,11 +86,16 @@ interface RunningInvocation {
   sessionId: number;
 }
 
+function invalidStateError(message: string): Error {
+  return Object.assign(new Error(message), { code: 'invalid_state' });
+}
+
 export class ControlledSession {
   readonly id: number;
   private readonly listeners = new Set<(event: AxiomEvent) => void>();
   private readonly outcomes = new Map<number, TurnOutcome>();
   private readonly waiters = new Map<number, (outcome: TurnOutcome) => void>();
+  private readonly pendingTurns = new Set<number>();
   private iterator: AsyncIterator<AxiomEvent> | null = null;
   private readonly childPumps = new Map<number, AsyncIterableIterator<AxiomEvent>>();
   private pumpStarted = false;
@@ -211,6 +216,7 @@ export class ControlledSession {
     }
     if (!outcome) return;
     const turnId = event.turn_id;
+    this.pendingTurns.delete(turnId);
     this.abortWhere((entry) => entry.turnId === turnId && entry.sessionId === event.session_id);
     this.outcomes.set(turnId, outcome);
     const waiter = this.waiters.get(turnId);
@@ -357,9 +363,38 @@ export class ControlledSession {
     };
   }
 
-  async submit(input: TurnInput): Promise<number> {
+  private async submitTracked(
+    input: TurnInput,
+  ): Promise<{ turnId: number; lateClose: boolean }> {
+    if (this.closed) {
+      throw invalidStateError('controlled session closed');
+    }
     this.ensurePump();
-    return this.session.submit(input);
+    const turnId = await this.session.submit(input);
+    this.pendingTurns.add(turnId);
+    // A terminal event can be dispatched while native submission is awaited; recordTerminal
+    // ran before the ID was locally known, so reconcile the cached outcome immediately.
+    if (this.outcomes.has(turnId)) {
+      this.pendingTurns.delete(turnId);
+    }
+    if (this.closed) {
+      try {
+        await this.session.cancel(turnId);
+      } catch {
+        // Best-effort: the turn may already be terminal or gone.
+      }
+      this.pendingTurns.delete(turnId);
+      return { turnId, lateClose: true };
+    }
+    return { turnId, lateClose: false };
+  }
+
+  async submit(input: TurnInput): Promise<number> {
+    const { turnId, lateClose } = await this.submitTracked(input);
+    if (lateClose) {
+      throw invalidStateError('controlled session closed');
+    }
+    return turnId;
   }
 
   async cancel(turnId: number): Promise<void> {
@@ -379,13 +414,14 @@ export class ControlledSession {
   }
 
   async run(input: TurnInput): Promise<TurnOutcome> {
-    this.ensurePump();
-    const turnId = await this.session.submit(input);
+    const { turnId, lateClose } = await this.submitTracked(input);
+    if (lateClose) return { status: 'cancelled' };
     const existing = this.outcomes.get(turnId);
     if (existing) {
       this.outcomes.delete(turnId);
       return existing;
     }
+    if (this.closed) return { status: 'cancelled' };
     return new Promise<TurnOutcome>((resolve) => {
       this.waiters.set(turnId, (outcome) => {
         this.outcomes.delete(turnId);
@@ -405,6 +441,15 @@ export class ControlledSession {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    const pending = [...this.pendingTurns];
+    this.pendingTurns.clear();
+    for (const turnId of pending) {
+      try {
+        await this.session.cancel(turnId);
+      } catch {
+        // Already-terminal or unknown turns do not make close() reject.
+      }
+    }
     this.abortWhere(() => true);
     this.listeners.clear();
     for (const [turnId, waiter] of this.waiters) {

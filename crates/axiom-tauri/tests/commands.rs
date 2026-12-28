@@ -2073,3 +2073,171 @@ async fn approval_window_cleanup_allows_replacement_and_preserves_others() {
     assert!(approvals_d.lock().unwrap().is_empty());
     state.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fast_run_terminals_never_escape_outcome_waiters() {
+    let runtime = Runtime::new(zero_retry()).unwrap();
+    let provider = ScriptedProvider::new("p");
+    runtime.register_provider(provider.clone()).unwrap();
+    let state = AgentState::new(runtime);
+    let sid = state
+        .create_for("win-a", config("p", "m", Some(vec![])))
+        .unwrap();
+    let (seen, sink) = collect_sink();
+    state
+        .subscribe_with_sink("win-a", sid, 0, sink)
+        .await
+        .unwrap();
+
+    for iteration in 0..32u64 {
+        let text = format!("reply-{iteration}");
+        provider.push(text_items(&text, iteration + 1, iteration + 2));
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            state.run_for(
+                "win-a",
+                sid,
+                TurnInput {
+                    text: "go".into(),
+                    images: Vec::new(),
+                },
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("iteration {iteration}: run_for timed out"))
+        .unwrap();
+        assert_eq!(outcome["status"], serde_json::json!("completed"));
+        assert_eq!(outcome["reason"], serde_json::json!("complete"));
+        assert_eq!(
+            outcome["usage"],
+            serde_json::json!({
+                "input_tokens": iteration + 1,
+                "output_tokens": iteration + 2
+            })
+        );
+        assert_eq!(
+            outcome["final_message"]["content"][0]["text"],
+            serde_json::json!(text)
+        );
+    }
+    assert!(
+        wait_for(Duration::from_secs(5), || {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::TurnCompleted(_)))
+                .count()
+                == 32
+        })
+        .await
+    );
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cleanup_run_admission_race_settles_or_rejects_without_orphans() {
+    for iteration in 0..24 {
+        let runtime = Runtime::new(zero_retry()).unwrap();
+        let started = Arc::new(AtomicUsize::new(0));
+        runtime
+            .register_provider(Arc::new(HangingProvider {
+                id: "hang".into(),
+                started: started.clone(),
+            }))
+            .unwrap();
+        let state = AgentState::new(runtime);
+        let sid = state
+            .create_for("win-a", config("hang", "m", Some(vec![])))
+            .unwrap();
+        let (seen, sink) = collect_sink();
+        state
+            .subscribe_with_sink("win-a", sid, 0, sink)
+            .await
+            .unwrap();
+
+        let run_state = state.clone();
+        let run_handle = tokio::spawn(async move {
+            run_state
+                .run_for(
+                    "win-a",
+                    sid,
+                    TurnInput {
+                        text: "go".into(),
+                        images: Vec::new(),
+                    },
+                )
+                .await
+        });
+        let cleanup_state = state.clone();
+        let cleanup_handle = tokio::spawn(async move {
+            cleanup_state.cleanup_window("win-a").await;
+        });
+        let run_result = tokio::time::timeout(Duration::from_secs(5), async {
+            cleanup_handle.await.expect("cleanup task");
+            run_handle.await.expect("run task")
+        })
+        .await
+        .unwrap_or_else(|_| panic!("iteration {iteration}: run/cleanup timed out"));
+
+        match &run_result {
+            Ok(outcome) => assert_eq!(
+                outcome["status"],
+                serde_json::json!("cancelled"),
+                "iteration {iteration}: admitted run must settle cancelled"
+            ),
+            Err(err) => assert_eq!(
+                err.code,
+                ErrorCode::NotFound,
+                "iteration {iteration}: cleanup must reject before admission"
+            ),
+        }
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .all(|e| !matches!(e.kind, EventKind::TurnCompleted(_))),
+            "iteration {iteration}: cleanup must never leave a completed turn"
+        );
+
+        if run_result.is_ok() {
+            let session = state.runtime().session(sid).unwrap();
+            let mut stream = session.subscribe(0).unwrap();
+            let cancelled = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match stream.next_batch().await {
+                        Ok(batch) => {
+                            for event in batch {
+                                match event.kind {
+                                    EventKind::TurnCancelled(_) => return Some(event.turn_id),
+                                    EventKind::TurnCompleted(_) | EventKind::TurnFailed(_) => {
+                                        panic!(
+                                            "iteration {iteration}: unexpected terminal {:?}",
+                                            event.kind
+                                        )
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Err(_) => return None,
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!("iteration {iteration}: timed out waiting for native TurnCancelled")
+            });
+            assert!(
+                cancelled.is_some(),
+                "iteration {iteration}: admitted turn must be cancelled"
+            );
+        } else {
+            assert_eq!(
+                started.load(Ordering::SeqCst),
+                0,
+                "iteration {iteration}: rejected run must not start provider work"
+            );
+        }
+        state.shutdown().await.unwrap();
+    }
+}

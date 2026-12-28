@@ -227,7 +227,8 @@ session.close().await?; // stops pumps, cancels pending runs; registered actions
   `auto_allow` (default `[Read]`) run without asking; a gated call with no handler or a handler
   error is denied with `permission_denied` / `denied by user`, and the turn continues.
 - `run()` resolves exactly once per turn (outcomes recorded before the waiter registered are
-  returned, not lost). `close()` settles pending runs with `Cancelled`; the wrapper's approval hook
+  returned, not lost). `close()` settles pending runs with `Cancelled` and cancels their tracked
+  native turns; the wrapper's approval hook
   and action metadata stay registered on the runtime (turn hooks cannot be unregistered), so
   registered actions remain gated after wrapper close: owned calls fail closed with
   `permission_denied`, and direct calls through the underlying session cannot bypass the closed
@@ -281,6 +282,13 @@ await session.close();
 - Rust-side, `AgentState::set_child_sink_factory` opts into automatic child-session subscription:
   the factory receives `(window, parent_session, child_session)` and returns the sink for the
   child's events (child events never mirror into the parent stream — frozen decision #11).
+
+Lifecycle across all three surfaces: `close()` (and Tauri `cleanup_window`) cancels tracked native
+turns in addition to settling local waiters, so closing while a turn is active, queued, or still
+being submitted leaves no orphaned native work. Submission racing closure either rejects
+(`invalid_state` once the wrapper is closed; `not_found` in Tauri when cleanup wins before native
+admission) or returns `cancelled` once the turn was admitted; `run()` never registers a waiter
+after close has drained waiters. Public signatures are unchanged.
 
 ## CLI hosts
 

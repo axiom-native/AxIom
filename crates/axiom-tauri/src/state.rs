@@ -80,8 +80,6 @@ struct StateInner {
     subscriptions: HashMap<SessionId, Subscription>,
     active_turns: HashMap<SessionId, HashSet<TurnId>>,
     observer: Option<Observer>,
-    /// Terminal outcomes recorded before their `axiom_run` waiter registered.
-    run_outcomes: HashMap<TurnId, Value>,
     /// One waiter per in-flight `axiom_run` call.
     run_waiters: HashMap<TurnId, RunWaiter>,
     /// Turns submitted through `axiom_run` awaiting their terminal event,
@@ -99,6 +97,12 @@ struct StateInner {
 pub struct AgentState {
     runtime: Runtime,
     inner: Arc<Mutex<StateInner>>,
+    /// Serializes native turn admission with terminal observation and window cleanup.
+    ///
+    /// Lock order: `turn_admission` → `approval_init` (when needed) → `StateInner`.
+    /// Never hold `turn_admission` or `StateInner` across an `.await`, a child-sink
+    /// factory call, an event sink, or any other host callback.
+    turn_admission: Arc<Mutex<()>>,
     /// Serializes approval hook registration/unregistration with its state mutations.
     approval_init: Arc<Mutex<()>>,
 }
@@ -109,6 +113,7 @@ impl AgentState {
         Self {
             runtime,
             inner: Arc::new(Mutex::new(StateInner::default())),
+            turn_admission: Arc::new(Mutex::new(())),
             approval_init: Arc::new(Mutex::new(())),
         }
     }
@@ -188,33 +193,57 @@ impl AgentState {
         session_id: SessionId,
         input: TurnInput,
     ) -> Result<TurnId> {
+        let (turn_id, _) = self.submit_admitted(window, session_id, input, false)?;
+        Ok(turn_id)
+    }
+
+    /// Submits a turn under `turn_admission`; when `register_waiter` is set, installs the
+    /// `run_pending` entry and `RunWaiter` before releasing admission so a terminal event
+    /// cannot be observed before the waiter exists.
+    fn submit_admitted(
+        &self,
+        window: &str,
+        session_id: SessionId,
+        input: TurnInput,
+        register_waiter: bool,
+    ) -> Result<(TurnId, Option<oneshot::Receiver<Value>>)> {
         self.ensure_owner(window, session_id)?;
         let session = self.runtime.session(session_id)?;
-        let turn_id = session.submit(input)?;
-        let owned = {
-            let mut inner = self.lock();
+        let admission = self
+            .turn_admission
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        {
+            let inner = self.lock();
             let owned = inner
                 .owners
                 .get(&session_id)
                 .is_some_and(|owner| owner == window);
-            if owned {
-                inner
-                    .active_turns
-                    .entry(session_id)
-                    .or_default()
-                    .insert(turn_id);
+            if !owned {
+                return Err(AxiomError::not_found("session not found for this window"));
             }
-            owned
-        };
-        if !owned {
-            if let Err(err) = session.cancel(turn_id)
-                && !matches!(err.code, ErrorCode::NotFound | ErrorCode::InvalidState)
-            {
-                return Err(err);
-            }
-            return Err(AxiomError::not_found("session not found for this window"));
         }
-        Ok(turn_id)
+        let turn_id = session.submit(input)?;
+        let rx = {
+            let mut inner = self.lock();
+            inner
+                .active_turns
+                .entry(session_id)
+                .or_default()
+                .insert(turn_id);
+            if register_waiter {
+                let (tx, rx) = oneshot::channel();
+                inner
+                    .run_pending
+                    .insert(turn_id, (session_id, window.to_owned()));
+                inner.run_waiters.insert(turn_id, RunWaiter { tx });
+                Some(rx)
+            } else {
+                None
+            }
+        };
+        drop(admission);
+        Ok((turn_id, rx))
     }
 
     /// Submits a turn and resolves with its serialized outcome
@@ -226,20 +255,8 @@ impl AgentState {
         session_id: SessionId,
         input: TurnInput,
     ) -> Result<Value> {
-        let turn_id = self.submit_for(window, session_id, input)?;
-        let rx = {
-            let mut inner = self.lock();
-            if let Some(outcome) = inner.run_outcomes.remove(&turn_id) {
-                inner.run_pending.remove(&turn_id);
-                return Ok(outcome);
-            }
-            let (tx, rx) = oneshot::channel();
-            inner
-                .run_pending
-                .insert(turn_id, (session_id, window.to_owned()));
-            inner.run_waiters.insert(turn_id, RunWaiter { tx });
-            rx
-        };
+        let (_turn_id, rx) = self.submit_admitted(window, session_id, input, true)?;
+        let rx = rx.expect("run waiter requested");
         Ok(rx
             .await
             .unwrap_or(serde_json::json!({"status": "cancelled"})))
@@ -587,6 +604,10 @@ impl AgentState {
         let mut actions = Vec::new();
         let mut child_candidates: Vec<SessionId> = Vec::new();
         {
+            let _admission = self
+                .turn_admission
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let mut inner = self.lock();
             for event in batch {
                 match &event.kind {
@@ -611,13 +632,11 @@ impl AgentState {
                                         inner.active_turns.remove(&session_id);
                                     }
                                 }
-                                // Record the outcome for a pending `axiom_run` waiter.
+                                // Settle the `axiom_run` waiter registered with admission.
                                 if inner.run_pending.remove(&turn_id).is_some() {
                                     let outcome = outcome_json(&event.kind);
                                     if let Some(waiter) = inner.run_waiters.remove(&turn_id) {
                                         let _ = waiter.tx.send(outcome);
-                                    } else {
-                                        inner.run_outcomes.insert(turn_id, outcome);
                                     }
                                 }
                             }
@@ -724,6 +743,10 @@ impl AgentState {
 
     fn revoke_session(&self, session_id: SessionId) {
         let turns = {
+            let _admission = self
+                .turn_admission
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let mut inner = self.lock();
             inner.pending.retain(|_, p| p.session_id != session_id);
             inner
@@ -749,6 +772,10 @@ impl AgentState {
 
     /// Stops every task and cancels active turns owned by a destroyed window.
     pub async fn cleanup_window(&self, window: &str) {
+        let admission = self
+            .turn_admission
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let approval_init = self.approval_init.lock().unwrap_or_else(|e| e.into_inner());
         let (owned, sessions, subs, hooks, actions, retired_approval_hook) = {
             let mut inner = self.lock();
@@ -816,6 +843,7 @@ impl AgentState {
             let _ = self.runtime.unregister_host_hook(hook_id);
         }
         drop(approval_init);
+        drop(admission);
         let _ = owned;
         for (sid, turn) in sessions {
             if let Ok(session) = self.runtime.session(sid) {
@@ -933,7 +961,6 @@ fn settle_runs(inner: &mut StateInner, session_id: SessionId) {
         if let Some(waiter) = inner.run_waiters.remove(&turn) {
             let _ = waiter.tx.send(serde_json::json!({"status": "cancelled"}));
         }
-        inner.run_outcomes.remove(&turn);
     }
 }
 

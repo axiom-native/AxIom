@@ -356,6 +356,9 @@ impl ControlledSession {
             if let Some(outcome) = st.outcomes.remove(&turn_id) {
                 return Ok(outcome);
             }
+            if st.closed {
+                return Ok(TurnOutcome::Cancelled);
+            }
             let (tx, rx) = oneshot::channel();
             st.waiters.insert(turn_id, tx);
             rx
@@ -376,7 +379,19 @@ impl ControlledSession {
     pub fn submit(&self, input: TurnInput) -> Result<TurnId> {
         self.check_open()?;
         let turn_id = self.session.submit(input)?;
-        self.inner.state.lock().unwrap().pending.insert(turn_id);
+        let closed = {
+            let mut st = self.inner.state.lock().unwrap();
+            if st.closed {
+                true
+            } else {
+                st.pending.insert(turn_id);
+                false
+            }
+        };
+        if closed {
+            let _ = self.session.cancel(turn_id);
+            return Err(AxiomError::invalid_state("controlled session closed"));
+        }
         Ok(turn_id)
     }
 

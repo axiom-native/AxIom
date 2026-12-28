@@ -2,13 +2,14 @@
 
 mod support;
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use axiom_core::event::EventKind;
-use axiom_core::{ErrorCode, Event, Result, ToolOutput, ToolSpec, TurnInput, Usage};
+use axiom_core::{ErrorCode, Event, Result, ToolOutput, ToolSpec, TurnId, TurnInput, Usage};
 use axiom_runtime::host::{ActionRisk, ApprovalDecision, ApprovalRequest};
 use axiom_runtime::{ControlOptions, EventStream, Session, TurnOutcome};
 use support::*;
@@ -749,4 +750,117 @@ async fn foreign_action_routing_remains_unchanged() {
             .any(|e| matches!(&e.kind, EventKind::TurnCompleted(_)))
     );
     controlled.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_close_admission_race_always_settles() {
+    for iteration in 0..24 {
+        let provider = ScriptedProvider::new("p");
+        let runtime = runtime_with(turn_config());
+        runtime.register_provider(provider.clone()).unwrap();
+        let gate = Gate::default();
+        provider.push_gated(gate.clone(), text_items("race", 1, 1));
+        provider.push(text_items("probe", 1, 1));
+        let controlled = runtime
+            .controlled_session(session_config(fifo_profile("p")), ControlOptions::default())
+            .unwrap();
+        let run_handle = tokio::spawn({
+            let controlled = controlled.clone();
+            async move {
+                controlled
+                    .run(TurnInput {
+                        text: "go".into(),
+                        images: Vec::new(),
+                    })
+                    .await
+            }
+        });
+        let close_handle = tokio::spawn({
+            let controlled = controlled.clone();
+            async move { controlled.close().await }
+        });
+        let (run_result, close_result) = tokio::time::timeout(Duration::from_secs(5), async {
+            let close_result = close_handle.await.expect("close task");
+            let run_result = run_handle.await.expect("run task");
+            (run_result, close_result)
+        })
+        .await
+        .unwrap_or_else(|_| panic!("iteration {iteration}: run/close timed out"));
+        close_result.expect("close");
+        match &run_result {
+            Ok(TurnOutcome::Cancelled | TurnOutcome::Completed { .. }) => {}
+            Ok(TurnOutcome::Failed { error }) => {
+                panic!("iteration {iteration}: unexpected run failure {error:?}")
+            }
+            Err(err) => assert_eq!(
+                err.code,
+                ErrorCode::InvalidState,
+                "iteration {iteration}: unexpected admission error {err:?}"
+            ),
+        }
+
+        // Cleanup release only: cancellation must not depend on the provider gate.
+        gate.release();
+        let session = runtime.session(controlled.id()).unwrap();
+        let stream = subscribe_after_close(&session, Duration::from_secs(5)).await;
+        let mut pump = Pump::new(stream);
+        let probe_id = session
+            .submit(TurnInput {
+                text: "probe".into(),
+                images: Vec::new(),
+            })
+            .unwrap();
+
+        // Native turn IDs are runtime-global and monotonic, so the probe's ID reveals
+        // whether the racing run was admitted without relying on timing.
+        let admitted = match probe_id.get() {
+            1 => false,
+            2 => true,
+            id => panic!("iteration {iteration}: unexpected probe turn id {id}"),
+        };
+        if run_result.is_ok() {
+            assert!(
+                admitted,
+                "iteration {iteration}: successful run must have admitted a native turn"
+            );
+        }
+        let race_id = admitted.then(|| TurnId::new(1).unwrap());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut terminals: HashMap<TurnId, usize> = HashMap::new();
+        loop {
+            let probe_done = terminals.get(&probe_id).copied() == Some(1);
+            let race_done = race_id.is_none_or(|id| terminals.get(&id).copied() == Some(1));
+            if probe_done && race_done {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "iteration {iteration}: timed out draining native terminals; seen={terminals:?}"
+            );
+            let event = pump.next(remaining).await;
+            if is_terminal(&event)
+                && let Some(turn_id) = event.turn_id
+            {
+                *terminals.entry(turn_id).or_default() += 1;
+            }
+        }
+        assert_eq!(terminals.get(&probe_id), Some(&1));
+        if let Some(race_id) = race_id {
+            assert_eq!(
+                terminals.get(&race_id),
+                Some(&1),
+                "iteration {iteration}: admitted race turn must reach exactly one terminal"
+            );
+            assert_eq!(terminals.len(), 2);
+        } else {
+            assert_eq!(
+                terminals.keys().copied().collect::<Vec<_>>(),
+                vec![probe_id],
+                "iteration {iteration}: rejected run must not leave a native turn"
+            );
+        }
+        runtime.shutdown().unwrap();
+    }
 }

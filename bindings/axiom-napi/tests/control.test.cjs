@@ -15,6 +15,50 @@ const echoSchema = {
   },
 };
 
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timeout: ${label}`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+async function waitFor(predicate, label, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (predicate()) return;
+    if (Date.now() >= deadline) throw new Error(`timeout waiting for ${label}`);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+function isTerminalEvent(event, turnId) {
+  if (turnId !== undefined && event.turn_id !== turnId) return false;
+  return event.type === 'turn.completed'
+    || event.type === 'turn.failed'
+    || event.type === 'turn.cancelled';
+}
+
+async function collectEventsUntil(iterator, predicate, label, timeoutMs = 5000) {
+  const events = [];
+  const deadline = Date.now() + timeoutMs;
+  try {
+    for (;;) {
+      if (predicate(events)) return events;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error(`timeout: ${label}`);
+      const next = await withTimeout(iterator.next(), remaining, label);
+      if (next.done) {
+        if (predicate(events)) return events;
+        throw new Error(`event stream ended before ${label}`);
+      }
+      events.push(next.value);
+    }
+  } finally {
+    await iterator.return().catch(() => {});
+  }
+}
+
 function driveScript(rt, responseText) {
   let requests = 0;
   const handle = (event) => {
@@ -759,15 +803,246 @@ test('close aborts running actions', async () => {
       driver.handle(event);
     });
     const runPromise = session.run({ text: 'go' });
-    await invoked;
+    const requested = await invoked;
+    const turnId = requested.turn_id;
+    const invocationId = requested.data.invocation_id;
     await session.close();
     assert.equal(signal.aborted, true);
     const outcome = await runPromise;
     assert.equal(outcome.status, 'cancelled');
+    const nativeEvents = await collectEventsUntil(
+      rt.session(session.id).events(0),
+      (seen) => seen.some((event) => isTerminalEvent(event, turnId)),
+      'native turn.cancelled after close',
+    );
+    const nativeTerminals = nativeEvents.filter((event) => isTerminalEvent(event, turnId));
+    assert.equal(nativeTerminals.length, 1);
+    assert.equal(nativeTerminals[0].type, 'turn.cancelled');
+    assert.equal(
+      nativeEvents.filter((event) => event.type === 'turn.completed' && event.turn_id === turnId).length,
+      0,
+    );
+    const toolCompleted = nativeEvents.filter(
+      (event) => event.type === 'tool.completed' && event.data.invocation_id === invocationId,
+    );
+    assert.equal(toolCompleted.length, 1);
+    assert.equal(toolCompleted[0].data.is_error, true);
+    assert.equal(toolCompleted[0].data.error.code, 'cancelled');
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(unhandled, []);
   } finally {
     process.off('unhandledRejection', onUnhandled);
+    await rt.shutdown();
+  }
+});
+
+test('close during native submission settles run cancelled', async () => {
+  const rt = new AgentRuntime({});
+  await rt.registerProviderBridge({ id: 'script' });
+  let releaseProvider;
+  const providerGate = new Promise((resolve) => {
+    releaseProvider = resolve;
+  });
+  let releaseSubmit;
+  const submitGate = new Promise((resolve) => {
+    releaseSubmit = resolve;
+  });
+  let providerRequestedResolve;
+  const providerRequested = new Promise((resolve) => {
+    providerRequestedResolve = resolve;
+  });
+  let nativeSubmittedResolve;
+  const nativeSubmitted = new Promise((resolve) => {
+    nativeSubmittedResolve = resolve;
+  });
+  const session = await rt.createControlledSession({
+    profile: { provider_id: 'script', model: 'fixture' },
+  });
+  const originalSubmit = session.session.submit.bind(session.session);
+  session.session.submit = async (input) => {
+    const turnId = await originalSubmit(input);
+    nativeSubmittedResolve(turnId);
+    await submitGate;
+    return turnId;
+  };
+  session.onEvent((event) => {
+    if (event.type !== 'provider.request') return;
+    const requestId = event.data.request_id;
+    providerRequestedResolve();
+    void (async () => {
+      await providerGate;
+      try {
+        await emitWithRetry(rt, requestId, { type: 'text_delta', delta: 'late' });
+        await emitWithRetry(rt, requestId, {
+          type: 'usage',
+          usage: { input_tokens: 1, output_tokens: 1 },
+        });
+        await emitWithRetry(rt, requestId, { type: 'finish', reason: 'stop' });
+        await rt.providerComplete(requestId);
+      } catch {
+        // The turn was cancelled while the provider gate was closed.
+      }
+    })();
+  });
+  try {
+    const running = session.run({ text: 'go' });
+    const turnId = await withTimeout(nativeSubmitted, 5000, 'native submission');
+    await withTimeout(providerRequested, 5000, 'provider request');
+    await withTimeout(session.close(), 5000, 'close');
+    releaseSubmit();
+    const outcome = await withTimeout(running, 5000, 'run settlement');
+    assert.equal(outcome.status, 'cancelled');
+    const nativeEvents = await collectEventsUntil(
+      rt.session(session.id).events(0),
+      (seen) => seen.some((event) => isTerminalEvent(event, turnId)),
+      'native turn.cancelled after close during submission',
+    );
+    const terminals = nativeEvents.filter((event) => isTerminalEvent(event, turnId));
+    assert.equal(terminals.length, 1);
+    assert.equal(terminals[0].type, 'turn.cancelled');
+    assert.equal(
+      nativeEvents.filter((event) => event.type === 'turn.completed' && event.turn_id === turnId).length,
+      0,
+    );
+  } finally {
+    releaseSubmit();
+    releaseProvider();
+    await rt.shutdown();
+  }
+});
+
+test('close cancels active and queued native turns', async () => {
+  const rt = new AgentRuntime({});
+  await rt.registerProviderBridge({ id: 'script' });
+  let releaseProvider;
+  const providerGate = new Promise((resolve) => {
+    releaseProvider = resolve;
+  });
+  let firstRequestedResolve;
+  const firstRequested = new Promise((resolve) => {
+    firstRequestedResolve = resolve;
+  });
+  const session = await rt.createControlledSession({
+    profile: { provider_id: 'script', model: 'fixture', turn_policy: 'fifo' },
+  });
+  const turnIds = [];
+  const originalSubmit = session.session.submit.bind(session.session);
+  session.session.submit = async (input) => {
+    const turnId = await originalSubmit(input);
+    turnIds.push(turnId);
+    return turnId;
+  };
+  session.onEvent((event) => {
+    if (event.type !== 'provider.request') return;
+    const requestId = event.data.request_id;
+    firstRequestedResolve();
+    void (async () => {
+      await providerGate;
+      try {
+        await emitWithRetry(rt, requestId, { type: 'text_delta', delta: 'late' });
+        await emitWithRetry(rt, requestId, {
+          type: 'usage',
+          usage: { input_tokens: 1, output_tokens: 1 },
+        });
+        await emitWithRetry(rt, requestId, { type: 'finish', reason: 'stop' });
+        await rt.providerComplete(requestId);
+      } catch {
+        // The active turn was cancelled before the gate opened.
+      }
+    })();
+  });
+  try {
+    const first = session.run({ text: 'one' });
+    await withTimeout(firstRequested, 5000, 'first provider request');
+    const second = session.run({ text: 'two' });
+    await waitFor(() => session.pendingTurns.size === 2, 'two pending turns');
+    await withTimeout(session.close(), 5000, 'close');
+    const outcomes = await withTimeout(Promise.all([first, second]), 5000, 'both runs settled');
+    assert.deepEqual(outcomes.map((outcome) => outcome.status), ['cancelled', 'cancelled']);
+    assert.equal(turnIds.length, 2);
+    const [firstId, secondId] = turnIds;
+    assert.notEqual(firstId, secondId);
+    const nativeEvents = await collectEventsUntil(
+      rt.session(session.id).events(0),
+      (seen) => [firstId, secondId].every((id) => seen.some((event) => isTerminalEvent(event, id))),
+      'both native turn cancellations',
+    );
+    for (const id of [firstId, secondId]) {
+      const terminals = nativeEvents.filter((event) => isTerminalEvent(event, id));
+      assert.equal(terminals.length, 1);
+      assert.equal(terminals[0].type, 'turn.cancelled');
+      assert.equal(
+        nativeEvents.filter((event) => event.type === 'turn.completed' && event.turn_id === id).length,
+        0,
+      );
+    }
+    const firstCancelIndex = nativeEvents.findIndex((event) => isTerminalEvent(event, firstId));
+    const secondCancelIndex = nativeEvents.findIndex((event) => isTerminalEvent(event, secondId));
+    assert.ok(firstCancelIndex >= 0 && secondCancelIndex > firstCancelIndex);
+  } finally {
+    releaseProvider();
+    await rt.shutdown();
+  }
+});
+
+test('fast terminals do not retain pending turn ids', async () => {
+  const rt = new AgentRuntime({});
+  await rt.registerProviderBridge({ id: 'script' });
+  const session = await rt.createControlledSession({
+    profile: { provider_id: 'script', model: 'fixture' },
+  });
+  const terminals = new Set();
+  const waiters = new Map();
+  const originalSubmit = session.session.submit.bind(session.session);
+  session.session.submit = async (input) => {
+    const turnId = await originalSubmit(input);
+    if (!terminals.has(turnId)) {
+      await new Promise((resolve) => waiters.set(turnId, resolve));
+    }
+    return turnId;
+  };
+  session.onEvent((event) => {
+    if (event.type === 'provider.request') {
+      const requestId = event.data.request_id;
+      void (async () => {
+        try {
+          await emitWithRetry(rt, requestId, { type: 'text_delta', delta: 'fast' });
+          await emitWithRetry(rt, requestId, {
+            type: 'usage',
+            usage: { input_tokens: 1, output_tokens: 1 },
+          });
+          await emitWithRetry(rt, requestId, { type: 'finish', reason: 'stop' });
+          await rt.providerComplete(requestId);
+        } catch {
+          // Session closed while responding.
+        }
+      })();
+      return;
+    }
+    if (isTerminalEvent(event)) {
+      terminals.add(event.turn_id);
+      const resolve = waiters.get(event.turn_id);
+      if (resolve) {
+        waiters.delete(event.turn_id);
+        resolve();
+      }
+    }
+  });
+  try {
+    const outcome = await withTimeout(session.run({ text: 'one' }), 5000, 'fast run');
+    assert.equal(outcome.status, 'completed');
+    assert.equal(outcome.final_message.content[0].text, 'fast');
+    assert.equal(session.pendingTurns.size, 0);
+    assert.equal(terminals.size, 1);
+
+    const turnId = await withTimeout(session.submit({ text: 'two' }), 5000, 'fast submit');
+    assert.equal(typeof turnId, 'number');
+    assert.equal(terminals.has(turnId), true);
+    assert.equal(session.pendingTurns.size, 0);
+    assert.equal(terminals.size, 2);
+  } finally {
+    session.session.submit = originalSubmit;
+    await session.close();
     await rt.shutdown();
   }
 });
