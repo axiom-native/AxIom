@@ -284,6 +284,51 @@ class RuntimeTestCase(unittest.TestCase):
             session.cancel(turn_id)
         self.assertIn(ctx2.exception.code, {"not_found", "invalid_state"})
 
+    def test_plain_session_cancel_does_not_retain_cancel_state(self) -> None:
+        rt = self._new_runtime()
+        session = rt.create_session({"profile": _profile()})
+        stream = session.events(0)
+        self.addCleanup(stream.close)
+        first = stream.poll(1000)
+        self.assertIsNotNone(first)
+        assert first is not None
+        self.assertEqual(first[0]["type"], "session.created")
+
+        turn_id = session.submit({"text": "hi"})
+        events: list[dict[str, Any]] = []
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if any(e["type"] == "provider.request" for e in events):
+                break
+            batch = stream.poll(200)
+            if batch is not None:
+                events.extend(batch)
+        self.assertTrue(
+            any(e["type"] == "provider.request" for e in events)
+        )
+
+        session.cancel(turn_id)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if any(
+                e["type"]
+                in {"turn.completed", "turn.failed", "turn.cancelled"}
+                for e in events
+            ):
+                break
+            batch = stream.poll(200)
+            if batch is not None:
+                events.extend(batch)
+        terminal = [
+            e
+            for e in events
+            if e["type"]
+            in {"turn.completed", "turn.failed", "turn.cancelled"}
+        ]
+        self.assertEqual([e["type"] for e in terminal], ["turn.cancelled"])
+        self.assertEqual(rt._core._cancelled_turns, set())
+        self.assertEqual(rt._core._cancelled_invocations, {})
+
     def test_set_context_is_temporary_and_validated(self) -> None:
         rt = self._new_runtime()
         session = rt.create_session({"profile": _profile()})

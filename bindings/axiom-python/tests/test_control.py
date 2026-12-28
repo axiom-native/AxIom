@@ -979,6 +979,35 @@ class ControlSyncTests(unittest.TestCase):
         self.assertIn("from-child", json.dumps(child_history))
         self.assertIn(child_id, rt.list_sessions())
 
+    def test_terminal_event_clears_child_session_cancel_state(self) -> None:
+        rt = self._runtime()
+        session = self._session(rt, _profile())
+        core = rt._core
+        child_id = 4242
+        core.register_child_session(session.id, child_id)
+        with core._cancel_cond:
+            core._cancelled_turns.add((child_id, 7))
+        event: dict[str, Any] = {
+            "session_id": child_id,
+            "turn_id": 7,
+            "type": "turn.completed",
+            "seq": 1,
+            "data": {"reason": "complete", "final_message": {}, "usage": {}},
+        }
+        session._record_terminal_sync(event, {})
+        self.assertNotIn((child_id, 7), core._cancelled_turns)
+
+    def test_close_clears_wrapper_cancel_state(self) -> None:
+        rt = self._runtime()
+        session = self._session(rt, _profile())
+        core = rt._core
+        with core._cancel_cond:
+            core._cancelled_turns.add((session.id, 99))
+            core._cancelled_invocations[999] = session.id
+        session.close()
+        self.assertNotIn((session.id, 99), core._cancelled_turns)
+        self.assertNotIn(999, core._cancelled_invocations)
+
     def test_context_manager_closes_and_delegates_export(self) -> None:
         rt = self._runtime()
         session = self._session(rt, _profile())
