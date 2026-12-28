@@ -1,4 +1,9 @@
-"""Loop-affine ``asyncio`` facades over the synchronous core."""
+"""Loop-affine ``asyncio`` facades over the synchronous core.
+
+Blocking event-stream polls and closes run on a dedicated
+``ThreadPoolExecutor`` owned by ``AsyncRuntime``, while control-plane native
+calls run on the event loop's default executor.
+"""
 
 from __future__ import annotations
 
@@ -7,6 +12,7 @@ import inspect
 import threading
 from collections import deque
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from types import TracebackType
 from typing import Any, Self, TypeVar, cast
 
@@ -38,6 +44,12 @@ from .types import (
 T = TypeVar("T")
 
 _NO_PENDING = object()
+
+# Blocking native stream polls run on their own executor so idle async
+# streams and controlled-session pumps cannot starve control-plane
+# `to_thread` calls on the loop's default executor. Polls beyond this bound
+# queue and delay only event delivery, never control-plane calls.
+_POLL_WORKERS = 64
 
 
 class AsyncEventStream:
@@ -129,7 +141,7 @@ class AsyncEventStream:
         self, loop: asyncio.AbstractEventLoop
     ) -> asyncio.Future[None]:
         waiter: asyncio.Future[None] = loop.create_future()
-        task = loop.create_task(asyncio.to_thread(self._worker_body))
+        task = loop.create_task(self._runtime._poll(self._worker_body))
         task.add_done_callback(self._worker_finished)
         self._worker_active = True
         self._worker_task = task
@@ -189,7 +201,7 @@ class AsyncEventStream:
         if task is not None:
             await asyncio.gather(task, return_exceptions=True)
         try:
-            await asyncio.to_thread(self._close_core)
+            await self._runtime._poll(self._close_core)
         finally:
             with self._cond:
                 self._core = None
@@ -273,7 +285,12 @@ class AsyncSession:
 
 
 class AsyncRuntime:
-    """``asyncio`` runtime host handle bound to the first active event loop."""
+    """``asyncio`` runtime host handle bound to the first active event loop.
+
+    Blocking event-stream polls and closes run on a dedicated
+    ``ThreadPoolExecutor`` owned by this runtime, while control-plane native
+    calls run on the event loop's default executor.
+    """
 
     def __init__(self, config: RuntimeConfig | None = None) -> None:
         lib = native.load_library()
@@ -283,6 +300,10 @@ class AsyncRuntime:
         self._lock = threading.Lock()
         self._streams: set[AsyncEventStream] = set()
         self._shutdown_task: asyncio.Task[None] | None = None
+        self._poll_executor = ThreadPoolExecutor(
+            max_workers=_POLL_WORKERS,
+            thread_name_prefix="axiom-stream-poll",
+        )
 
     def _bind_loop(self) -> asyncio.AbstractEventLoop:
         loop = asyncio.get_running_loop()
@@ -297,6 +318,11 @@ class AsyncRuntime:
     async def _dispatch(self, fn: Callable[..., T], *args: Any) -> T:
         self._bind_loop()
         return await asyncio.to_thread(fn, *args)
+
+    async def _poll(self, fn: Callable[..., T], *args: Any) -> T:
+        """Run one blocking stream poll/close on the dedicated poll executor."""
+        loop = self._bind_loop()
+        return await loop.run_in_executor(self._poll_executor, fn, *args)
 
     def _register_stream(self, stream: AsyncEventStream) -> None:
         with self._lock:
@@ -458,37 +484,40 @@ class AsyncRuntime:
         await self._dispatch(self._core.set_log_callback, callback)
 
     async def _shutdown_cleanup(self) -> None:
-        first_error: AxiomError | None = None
-        controlled = [
-            wrapper
-            for wrapper in self._core.async_controlled_sessions()
-            if isinstance(wrapper, AsyncControlledSession)
-        ]
-        for wrapper in controlled:
+        try:
+            first_error: AxiomError | None = None
+            controlled = [
+                wrapper
+                for wrapper in self._core.async_controlled_sessions()
+                if isinstance(wrapper, AsyncControlledSession)
+            ]
+            for wrapper in controlled:
+                try:
+                    await wrapper.close()
+                except AxiomError as exc:
+                    if first_error is None:
+                        first_error = exc
+            self._core.shutdown_async_executor()
+            with self._lock:
+                streams = list(self._streams)
+            if streams:
+                results = await asyncio.gather(
+                    *(stream.aclose() for stream in streams),
+                    return_exceptions=True,
+                )
+                for result in results:
+                    if first_error is None and isinstance(result, AxiomError):
+                        first_error = result
             try:
-                await wrapper.close()
+                await asyncio.to_thread(self._core.finish_shutdown)
             except AxiomError as exc:
                 if first_error is None:
-                    first_error = exc
-        self._core.shutdown_async_executor()
-        with self._lock:
-            streams = list(self._streams)
-        if streams:
-            results = await asyncio.gather(
-                *(stream.aclose() for stream in streams),
-                return_exceptions=True,
-            )
-            for result in results:
-                if first_error is None and isinstance(result, AxiomError):
-                    first_error = result
-        try:
-            await asyncio.to_thread(self._core.finish_shutdown)
-        except AxiomError as exc:
-            if first_error is None:
-                raise
-            raise first_error from exc
-        if first_error is not None:
-            raise first_error
+                    raise
+                raise first_error from exc
+            if first_error is not None:
+                raise first_error
+        finally:
+            self._poll_executor.shutdown(wait=True)
 
     async def shutdown(self) -> None:
         """Shut down once; callers share one cleanup task via ``shield``."""

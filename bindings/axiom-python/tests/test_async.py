@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import unittest
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
 import helpers
@@ -21,6 +22,18 @@ PROFILE: dict[str, Any] = {
     "model": "fixture",
     "tools": [],
 }
+
+
+class _CountingExecutor(ThreadPoolExecutor):
+    def __init__(self, max_workers: int) -> None:
+        super().__init__(max_workers=max_workers)
+        self.submissions = 0
+
+    def submit(
+        self, fn: Any, /, *args: Any, **kwargs: Any
+    ) -> Future[Any]:
+        self.submissions += 1
+        return super().submit(fn, *args, **kwargs)
 
 
 async def _emit_with_retry(
@@ -398,6 +411,77 @@ class AsyncRuntimeTestCase(unittest.IsolatedAsyncioTestCase):
             await rt.create_session({"profile": PROFILE})
         self.assertEqual(ctx.exception.code, "invalid_state")
         self.assertIn("closed", ctx.exception.message)
+
+    async def test_idle_stream_poll_uses_dedicated_executor(self) -> None:
+        loop = asyncio.get_running_loop()
+        counting = _CountingExecutor(max_workers=1)
+        loop.set_default_executor(counting)
+        rt = await self._new_runtime()
+        session = await rt.create_session({"profile": PROFILE})
+        stream = session.events(0)
+        first = await asyncio.wait_for(stream.__anext__(), 5.0)
+        self.assertEqual(first["type"], "session.created")
+
+        baseline = counting.submissions
+        task = asyncio.create_task(stream.__anext__())
+        await asyncio.sleep(0.05)
+        self.assertEqual(counting.submissions, baseline)
+        sessions = await asyncio.wait_for(rt.list_sessions(), 5.0)
+        self.assertEqual(sessions, [session.id])
+        self.assertEqual(counting.submissions, baseline + 1)
+
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await stream.aclose()
+        await rt.shutdown()
+
+    async def test_control_plane_stays_responsive_with_many_idle_streams(
+        self,
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        rt = await self._new_runtime()
+        sessions = [
+            await rt.create_session({"profile": PROFILE}) for _ in range(8)
+        ]
+        streams = [session.events(0) for session in sessions]
+        for stream in streams:
+            first = await asyncio.wait_for(stream.__anext__(), 5.0)
+            self.assertEqual(first["type"], "session.created")
+
+        tasks = [asyncio.create_task(stream.__anext__()) for stream in streams]
+        await asyncio.sleep(0.05)
+        session_ids = sorted(await asyncio.wait_for(rt.list_sessions(), 0.25))
+        self.assertEqual(session_ids, sorted(session.id for session in sessions))
+
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for stream in streams:
+            await stream.aclose()
+        await rt.shutdown()
+
+    async def test_shutdown_joins_poll_executor_threads(self) -> None:
+        rt = await self._new_runtime()
+        session = await rt.create_session({"profile": PROFILE})
+        stream = session.events(0)
+        first = await asyncio.wait_for(stream.__anext__(), 5.0)
+        self.assertEqual(first["type"], "session.created")
+        pending = asyncio.create_task(stream.__anext__())
+        await asyncio.sleep(0.05)
+
+        await asyncio.wait_for(rt.shutdown(), 5.0)
+        with self.assertRaises(StopAsyncIteration):
+            await asyncio.wait_for(pending, 5.0)
+        await stream.aclose()
+        self.assertEqual(
+            [
+                thread.name
+                for thread in threading.enumerate()
+                if thread.name.startswith("axiom-stream-poll")
+            ],
+            [],
+        )
 
     async def test_restore_delete_and_context(self) -> None:
         rt = await self._new_runtime()

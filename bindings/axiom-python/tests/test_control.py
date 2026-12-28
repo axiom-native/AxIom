@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
 import helpers
@@ -73,6 +74,18 @@ def _emit_calls(
     )
     emit_with_retry(rt, request_id, {"type": "finish", "reason": "tool_calls"})
     rt.provider_complete(request_id)
+
+
+class _CountingExecutor(ThreadPoolExecutor):
+    def __init__(self, max_workers: int) -> None:
+        super().__init__(max_workers=max_workers)
+        self.submissions = 0
+
+    def submit(
+        self, fn: Any, /, *args: Any, **kwargs: Any
+    ) -> Future[Any]:
+        self.submissions += 1
+        return super().submit(fn, *args, **kwargs)
 
 
 async def _emit_with_retry_async(
@@ -1701,3 +1714,16 @@ class ControlAsyncTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(AxiomError) as cm:
             await session.submit({"text": "go"})
         self.assertEqual(cm.exception.code, "invalid_state")
+
+    async def test_async_controlled_pump_uses_dedicated_executor(self) -> None:
+        loop = asyncio.get_running_loop()
+        counting = _CountingExecutor(max_workers=1)
+        loop.set_default_executor(counting)
+        rt = await self._runtime()
+        session = await rt.create_controlled_session({"profile": _profile()})
+        session.on_event(lambda event: None)
+        baseline = counting.submissions
+        await asyncio.sleep(0.2)
+        self.assertEqual(counting.submissions, baseline)
+        await session.close()
+        await rt.shutdown()
