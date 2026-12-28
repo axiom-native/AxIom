@@ -7,18 +7,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { npmCommand } from './lib/npm.mjs';
+import { withTemporaryNpmUserConfig } from './lib/npm-auth.mjs';
 import { readTarGz } from './lib/archive.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const dist = path.join(root, 'dist');
-// Temporary .npmrc state for npm publish (npm ignores NODE_AUTH_TOKEN env auth).
-const npmrcPath = path.join(root, '.npmrc');
-const hadNpmrc = fs.existsSync(npmrcPath);
-const prevNpmrc = hadNpmrc ? fs.readFileSync(npmrcPath, 'utf8') : null;
-function npmrcRestore() {
-  if (hadNpmrc) fs.writeFileSync(npmrcPath, prevNpmrc);
-  else fs.rmSync(npmrcPath, { force: true });
-}
 function readTarEntry(tgz, entry) {
   const entries = readTarGz(fs.readFileSync(tgz));
   const value = entries.get(entry);
@@ -34,7 +27,7 @@ const run = (cmd, args, opts = {}) => {
   }
   return execFileSync(cmd, args, { cwd: root, stdio: 'inherit', ...opts });
 };
-function fail(msg) { console.error(`publish blocked: ${msg}`); process.exit(1); }
+function fail(msg) { throw new Error(`publish blocked: ${msg}`); }
 function version() {
   const m = /\[workspace\.package\][\s\S]*?\bversion\s*=\s*"([^"]+)"/.exec(fs.readFileSync(path.join(root, 'Cargo.toml'), 'utf8'));
   if (!m) fail('cannot read workspace version');
@@ -101,101 +94,98 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function main() {
   if (process.env.AXIOM_PUBLISH_AUTHORIZED !== 'true') fail('AXIOM_PUBLISH_AUTHORIZED is not true');
   for (const key of ['CARGO_REGISTRY_TOKEN', 'NPM_TOKEN', 'GH_TOKEN']) if (!process.env[key]) fail(`missing ${key}`);
-  const v = version();
-  if (process.env.GITHUB_REF_NAME && process.env.GITHUB_REF_NAME !== `v${v}`) fail(`tag ${process.env.GITHUB_REF_NAME} != v${v}`);
-  run(process.execPath, ['scripts/release.mjs', '--verify']);
-  run(process.execPath, ['scripts/names.mjs', '--check']);
-  const names = JSON.parse(fs.readFileSync(path.join(root, 'release/names.json'), 'utf8'));
-  if (!names.scopeAuthorization.verified) fail('npm scope ownership is unverified; external npm publication remains blocked');
-  // Scope proof: the selected family's org must be accessible with the publishing token.
-  // npm pack mangles scoped names to flat tarballs: @axiom-native/agent -> axiom-native-agent-<v>.tgz
-  const mangle = (pkgName) => pkgName.replace(/^@([^/]+)\//, '$1-');
-  const npmScope = (names.npm.main.match(/^@([^/]+)\//) || [])[1];
-  if (npmScope) {
-    try {
-      const { cmd: exe, args: prefix } = npmCommand();
-      execFileSync(exe, [...prefix, 'org', 'ls', npmScope], { cwd: root, stdio: 'pipe' });
-    } catch {
-      fail(`npm org ls ${npmScope} failed; scope authorization not proven`);
-    }
-  }
-
-  for (const pkg of ['axiom-agent-core', 'axiom-agent-providers', 'axiom-agent-runtime', 'axiom-agent-capi', 'axiom-agent-tauri']) {
-    const crateFile = path.join(dist, `${pkg}-${v}.crate`);
-    if (!fs.existsSync(crateFile)) fail(`missing ${crateFile}`);
-    const info = await fetchJson(`https://crates.io/api/v1/crates/${pkg}/${v}`);
-    if (info.status === 200) {
-      const remote = info.body && info.body.version && info.body.version.checksum;
-      if (!remote) fail(`${pkg}@${v} is published but its registry checksum is unreadable`);
-      if (remote === sha256(crateFile)) {
-        console.log(`${pkg}@${v} already published (checksum matches), skipping`);
-        continue;
+  return withTemporaryNpmUserConfig(process.env.NPM_TOKEN, async (userconfigPath) => {
+    const v = version();
+    if (process.env.GITHUB_REF_NAME && process.env.GITHUB_REF_NAME !== `v${v}`) fail(`tag ${process.env.GITHUB_REF_NAME} != v${v}`);
+    run(process.execPath, ['scripts/release.mjs', '--verify']);
+    run(process.execPath, ['scripts/names.mjs', '--check']);
+    const names = JSON.parse(fs.readFileSync(path.join(root, 'release/names.json'), 'utf8'));
+    if (!names.scopeAuthorization.verified) fail('npm scope ownership is unverified; external npm publication remains blocked');
+    // Scope proof: the selected family's org must be accessible with the publishing token.
+    // npm pack mangles scoped names to flat tarballs: @axiom-native/agent -> axiom-native-agent-<v>.tgz
+    const mangle = (pkgName) => pkgName.replace(/^@([^/]+)\//, '$1-');
+    const npmScope = (names.npm.main.match(/^@([^/]+)\//) || [])[1];
+    if (npmScope) {
+      try {
+        run('npm', ['--userconfig', userconfigPath, 'org', 'ls', npmScope], { stdio: 'pipe' });
+      } catch {
+        fail(`npm org ls ${npmScope} failed; scope authorization not proven`);
       }
-      // Byte checksums of .crate files differ across builds of the same sources (tar headers
-      // and the embedded git sha in .cargo_vcs_info.json). Before failing, compare the
-      // unpacked content file-by-file (ignoring the vcs sha file); identical content means
-      // the published version is ours and re-publishing is a safe no-op.
-      if (await crateContentMatches(crateFile, remote)) {
-        console.log(`${pkg}@${v} already published (content matches, vcs sha differs), skipping`);
-        continue;
+    }
+
+    for (const pkg of ['axiom-agent-core', 'axiom-agent-providers', 'axiom-agent-runtime', 'axiom-agent-capi', 'axiom-agent-tauri']) {
+      const crateFile = path.join(dist, `${pkg}-${v}.crate`);
+      if (!fs.existsSync(crateFile)) fail(`missing ${crateFile}`);
+      const info = await fetchJson(`https://crates.io/api/v1/crates/${pkg}/${v}`);
+      if (info.status === 200) {
+        const remote = info.body && info.body.version && info.body.version.checksum;
+        if (!remote) fail(`${pkg}@${v} is published but its registry checksum is unreadable`);
+        if (remote === sha256(crateFile)) {
+          console.log(`${pkg}@${v} already published (checksum matches), skipping`);
+          continue;
+        }
+        // Byte checksums of .crate files differ across builds of the same sources (tar headers
+        // and the embedded git sha in .cargo_vcs_info.json). Before failing, compare the
+        // unpacked content file-by-file (ignoring the vcs sha file); identical content means
+        // the published version is ours and re-publishing is a safe no-op.
+        if (await crateContentMatches(crateFile, remote)) {
+          console.log(`${pkg}@${v} already published (content matches, vcs sha differs), skipping`);
+          continue;
+        }
+        fail(`${pkg}@${v} already published with different content`);
       }
-      fail(`${pkg}@${v} already published with different content`);
+      if (info.status !== 404) fail(`crates.io preflight for ${pkg} returned ${info.status}`);
+      run('cargo', ['publish', '-p', pkg, '--locked']);
+      for (let i = 0; i < 30; i += 1) {
+        const check = await fetchJson(`https://crates.io/api/v1/crates/${pkg}/${v}`);
+        if (check.status === 200) break;
+        await sleep(3000);
+      }
     }
-    if (info.status !== 404) fail(`crates.io preflight for ${pkg} returned ${info.status}`);
-    run('cargo', ['publish', '-p', pkg, '--locked']);
-    for (let i = 0; i < 30; i += 1) {
-      const check = await fetchJson(`https://crates.io/api/v1/crates/${pkg}/${v}`);
-      if (check.status === 200) break;
-      await sleep(3000);
-    }
-  }
 
-  // npm does not honor NODE_AUTH_TOKEN for registry auth; it reads credentials from
-  // .npmrc config. Write a temporary project .npmrc carrying the token for the publish
-  // calls; npmrcRestore() puts the previous state back afterwards.
-  fs.writeFileSync(npmrcPath, `//registry.npmjs.org/:_authToken=${process.env.NPM_TOKEN}\nregistry=https://registry.npmjs.org/\n`);
-  const publishNpm = async (tarball) => {
-    // Absolute path: a relative path makes npm treat the tarball as a package spec
-    // (git/registry) depending on cwd, which surfaces as ENEEDAUTH or git errors in CI.
-    const abs = path.isAbsolute(tarball) ? tarball : path.join(root, tarball);
-    // npm rejects re-publishing an existing version (403). Read the tarball's manifest,
-    // check the registry, and skip when this exact version is already live.
-    const pkgJson = JSON.parse(readTarEntry(abs, 'package/package.json').toString('utf8'));
-    const { status, body } = await fetchJson(`https://registry.npmjs.org/${encodeURIComponent(pkgJson.name)}`);
-    if (status === 200 && body && body['dist-tags'] && body['dist-tags'].latest === pkgJson.version) {
-      console.log(`${pkgJson.name}@${pkgJson.version} already published, skipping`);
-      return;
-    }
-    run('npm', ['publish', abs, '--access', 'public'], { env: { ...process.env, NODE_AUTH_TOKEN: process.env.NPM_TOKEN } });
-  };
-  const platformPkgs = Object.values(names.npm.platformPackages);
-  const platformFiles = platformPkgs.map((p) => path.join(dist, `${mangle(p)}-${v}.tgz`)).filter((f) => fs.existsSync(f));
-  if (platformFiles.length !== platformPkgs.length) fail('merged dist must contain every declared npm platform tarball before publication');
-  for (const file of platformFiles) await publishNpm(file);
-  await publishNpm(path.join(dist, `${mangle(names.npm.main)}-${v}.tgz`));
+    // npm does not honor NODE_AUTH_TOKEN for registry auth; it reads credentials from
+    // userconfig. The helper keeps the token in a restrictive temporary file outside the
+    // repository and removes it after these npm calls finish.
+    const publishNpm = async (tarball) => {
+      // Absolute path: a relative path makes npm treat the tarball as a package spec
+      // (git/registry) depending on cwd, which surfaces as ENEEDAUTH or git errors in CI.
+      const abs = path.isAbsolute(tarball) ? tarball : path.join(root, tarball);
+      // npm rejects re-publishing an existing version (403). Read the tarball's manifest,
+      // check the registry, and skip when this exact version is already live.
+      const pkgJson = JSON.parse(readTarEntry(abs, 'package/package.json').toString('utf8'));
+      const { status, body } = await fetchJson(`https://registry.npmjs.org/${encodeURIComponent(pkgJson.name)}`);
+      if (status === 200 && body && body['dist-tags'] && body['dist-tags'].latest === pkgJson.version) {
+        console.log(`${pkgJson.name}@${pkgJson.version} already published, skipping`);
+        return;
+      }
+      run('npm', ['--userconfig', userconfigPath, 'publish', abs, '--access', 'public'], { env: { ...process.env, NODE_AUTH_TOKEN: process.env.NPM_TOKEN } });
+    };
+    const platformPkgs = Object.values(names.npm.platformPackages);
+    const platformFiles = platformPkgs.map((p) => path.join(dist, `${mangle(p)}-${v}.tgz`)).filter((f) => fs.existsSync(f));
+    if (platformFiles.length !== platformPkgs.length) fail('merged dist must contain every declared npm platform tarball before publication');
+    for (const file of platformFiles) await publishNpm(file);
+    await publishNpm(path.join(dist, `${mangle(names.npm.main)}-${v}.tgz`));
 
-  // Release assets must be files: dist also holds the examples/ and schema/ directories,
-  // which gh cannot upload. SHA256SUMS goes last so it covers the full asset list.
-  const assets = fs.readdirSync(dist, { withFileTypes: true })
-    .filter((e) => e.isFile() && e.name !== 'SHA256SUMS')
-    .map((e) => path.join(dist, e.name));
-  const releaseExists = await (async () => {
-    try {
-      const res = await fetch(`https://api.github.com/repos/axiom-native/AxIom/releases/tags/v${v}`, {
-        headers: { authorization: `Bearer ${process.env.GH_TOKEN}`, accept: 'application/vnd.github+json' },
-      });
-      return res.ok;
-    } catch { return false; }
-  })();
-  if (releaseExists) {
-    run('gh', ['release', 'upload', `v${v}`, ...assets, path.join(dist, 'SHA256SUMS'), '--clobber'], { env: { ...process.env, GH_TOKEN: process.env.GH_TOKEN } });
-  } else {
-    run('gh', ['release', 'create', `v${v}`, ...assets, path.join(dist, 'SHA256SUMS'), '--verify-tag', '--generate-notes'], { env: { ...process.env, GH_TOKEN: process.env.GH_TOKEN } });
-  }
-  console.log(`published AxIom v${v}`);
+    // Release assets must be files: dist also holds the examples/ and schema/ directories,
+    // which gh cannot upload. SHA256SUMS goes last so it covers the full asset list.
+    const assets = fs.readdirSync(dist, { withFileTypes: true })
+      .filter((e) => e.isFile() && e.name !== 'SHA256SUMS')
+      .map((e) => path.join(dist, e.name));
+    const releaseExists = await (async () => {
+      try {
+        const res = await fetch(`https://api.github.com/repos/axiom-native/AxIom/releases/tags/v${v}`, {
+          headers: { authorization: `Bearer ${process.env.GH_TOKEN}`, accept: 'application/vnd.github+json' },
+        });
+        return res.ok;
+      } catch { return false; }
+    })();
+    if (releaseExists) {
+      run('gh', ['release', 'upload', `v${v}`, ...assets, path.join(dist, 'SHA256SUMS'), '--clobber'], { env: { ...process.env, GH_TOKEN: process.env.GH_TOKEN } });
+    } else {
+      run('gh', ['release', 'create', `v${v}`, ...assets, path.join(dist, 'SHA256SUMS'), '--verify-tag', '--generate-notes'], { env: { ...process.env, GH_TOKEN: process.env.GH_TOKEN } });
+    }
+    console.log(`published AxIom v${v}`);
+  });
 }
 
-main().catch((err) => { console.error('publish failed:', err); process.exit(1); }).finally(() => {
-  // Restore the repository's .npmrc state (the token was written there for publish).
-  npmrcRestore();
-});
+main().catch((err) => { console.error('publish failed:', err); process.exitCode = 1; });

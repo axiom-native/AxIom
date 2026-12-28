@@ -7,21 +7,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createZip, readZip, readTarGz, peExports, walkFiles } from './lib/archive.mjs';
+import { missingAxiomSymbols, parseAxiomHeaderExports } from './lib/abi.mjs';
 import { npmCommand } from './lib/npm.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const distDir = path.join(root, 'dist');
 const stageRoot = path.join(root, 'build/release-stage');
-const REQUIRED_SYMBOLS = [
-  'axiom_abi_version', 'axiom_version', 'axiom_last_error',
-  'axiom_runtime_create', 'axiom_runtime_shutdown', 'axiom_runtime_free',
-  'axiom_session_create', 'axiom_session_delete', 'axiom_session_list', 'axiom_session_subscribe',
-  'axiom_session_submit', 'axiom_session_cancel', 'axiom_session_export_messages',
-  'axiom_stream_poll', 'axiom_stream_close',
-  'axiom_tool_register', 'axiom_tool_unregister', 'axiom_tool_complete',
-  'axiom_provider_register_bridge', 'axiom_provider_emit', 'axiom_provider_complete',
-  'axiom_string_free', 'axiom_events_free', 'axiom_set_log_callback',
-];
+const REQUIRED_SYMBOLS = parseAxiomHeaderExports(
+  fs.readFileSync(path.join(root, 'include/axiom/axiom.h'), 'utf8'),
+);
 const mode = process.argv.includes('--stage') ? 'stage' : process.argv.includes('--verify') ? 'verify' : null;
 if (!mode) {
   console.error('usage: node scripts/release.mjs --stage | --verify');
@@ -80,14 +74,14 @@ function verifyNativeArtifacts(sdkTree, platform) {
   if (platform.suffix === 'win32-x64-msvc') {
     const dll = path.join(sdkTree, 'bin', 'axiom.dll');
     const exports = new Set(peExports(fs.readFileSync(dll)));
-    const missing = REQUIRED_SYMBOLS.filter((sym) => !exports.has(sym));
+    const missing = missingAxiomSymbols(REQUIRED_SYMBOLS, exports);
     if (missing.length > 0) throw new Error(`axiom.dll missing exports: ${missing.join(', ')}`);
     return { tool: 'peExports', symbolsComplete: true, dynamicId: null };
   }
   if (platform.suffix.startsWith('linux')) {
     const real = path.join(sdkTree, 'lib', `libaxiom.so.${version}`);
     const symbols = parseNmSymbols(runCapture('nm', ['-D', '--defined-only', real]));
-    const missing = REQUIRED_SYMBOLS.filter((sym) => !symbols.has(sym));
+    const missing = missingAxiomSymbols(REQUIRED_SYMBOLS, symbols);
     if (missing.length > 0) throw new Error(`libaxiom.so missing exports: ${missing.join(', ')}`);
     const dynamic = runCapture('readelf', ['-d', real]);
     if (!/\(SONAME\).*\[libaxiom\.so\.1\]/.test(dynamic)) {
@@ -98,7 +92,7 @@ function verifyNativeArtifacts(sdkTree, platform) {
   if (platform.suffix.startsWith('darwin')) {
     const dylib = path.join(sdkTree, 'lib', 'libaxiom.dylib');
     const symbols = parseNmSymbols(runCapture('nm', ['-gU', dylib]));
-    const missing = REQUIRED_SYMBOLS.filter((sym) => !symbols.has(sym));
+    const missing = missingAxiomSymbols(REQUIRED_SYMBOLS, symbols);
     if (missing.length > 0) throw new Error(`libaxiom.dylib missing exports: ${missing.join(', ')}`);
     const dynamic = runCapture('otool', ['-D', dylib]);
     if (!dynamic.includes('@rpath/libaxiom.dylib')) {
@@ -427,7 +421,9 @@ function verifyStagedTree() {
       else {
         try {
           const exports = new Set(peExports(dll));
-          for (const sym of REQUIRED_SYMBOLS) check(exports.has(sym), `${manifest.sdkArchive}: DLL missing export ${sym}`);
+          for (const sym of missingAxiomSymbols(REQUIRED_SYMBOLS, exports)) {
+            errors.push(`${manifest.sdkArchive}: DLL missing export ${sym}`);
+          }
         } catch (err) { errors.push(`${manifest.sdkArchive}: export check failed: ${err.message}`); }
       }
       check(normalized.has('lib/axiom.lib') && normalized.has('lib/axiom_static.lib'), `${manifest.sdkArchive}: missing Windows libraries`);

@@ -137,6 +137,11 @@ jobs:
           . scripts/ci/git_bash_env.sh
           npm --prefix examples/tauri ci
           if [ "$RUNNER_OS" = "Linux" ]; then dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" npm --prefix examples/tauri run smoke; else npm --prefix examples/tauri run smoke; fi
+      - name: Release safety unit tests
+        shell: bash
+        run: |
+          . scripts/ci/git_bash_env.sh
+          node --test scripts/lib/abi.test.mjs scripts/lib/npm-auth.test.mjs
       - name: Stage release artifacts
         shell: bash
         run: |
