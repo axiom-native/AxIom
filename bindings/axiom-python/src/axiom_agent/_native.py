@@ -351,3 +351,179 @@ def _take_output(lib: Any, ptr: ctypes.c_void_p, free_name: str) -> Any:
     finally:
         getattr(lib, free_name)(ptr)
     return decode_json(raw)
+
+
+# ---------------------------------------------------------------------------
+# Typed C ABI call wrappers. All ctypes out-parameter plumbing stays here so
+# the rest of the package deals only in Python handles, integers, and JSON.
+# ---------------------------------------------------------------------------
+
+
+def _out_id(fn: Any, args: tuple[Any, ...], lib: Any, runtime: int) -> int:
+    out = ctypes.c_uint64(0)
+    code = fn(*args, ctypes.byref(out))
+    check_code(lib, int(code), runtime)
+    if out.value == 0:
+        raise AxiomError("internal", "native call returned an invalid identifier")
+    return int(out.value)
+
+
+def _out_string(fn: Any, args: tuple[Any, ...], lib: Any, runtime: int) -> Any:
+    out = ctypes.c_void_p(0)
+    code = fn(*args, ctypes.byref(out))
+    if code < 0:
+        # The ABI resets the out parameter on failure; free defensively if not.
+        if out.value:
+            lib.axiom_string_free(out)
+        raise read_last_error(lib, runtime, int(code))
+    return take_string_output(lib, out)
+
+
+def create_runtime(lib: Any, config_json: bytes) -> int:
+    handle = lib.axiom_runtime_create(config_json)
+    return check_handle(lib, handle, None)
+
+
+def shutdown_runtime(lib: Any, runtime: int) -> None:
+    code = int(lib.axiom_runtime_shutdown(runtime))
+    check_code(lib, code, runtime)
+
+
+def free_runtime(lib: Any, runtime: int) -> None:
+    lib.axiom_runtime_free(runtime)
+
+
+def create_session(lib: Any, runtime: int, config_json: bytes) -> int:
+    return _out_id(lib.axiom_session_create, (runtime, config_json), lib, runtime)
+
+
+def restore_session(lib: Any, runtime: int, restore_json: bytes) -> int:
+    return _out_id(lib.axiom_session_restore, (runtime, restore_json), lib, runtime)
+
+
+def delete_session(lib: Any, runtime: int, session_id: int) -> None:
+    code = int(lib.axiom_session_delete(runtime, session_id))
+    check_code(lib, code, runtime)
+
+
+def list_sessions(lib: Any, runtime: int) -> Any:
+    return _out_string(lib.axiom_session_list, (runtime,), lib, runtime)
+
+
+def list_session_infos(lib: Any, runtime: int) -> Any:
+    return _out_string(lib.axiom_session_list_info, (runtime,), lib, runtime)
+
+
+def subscribe_session(lib: Any, runtime: int, session_id: int, after_seq: int) -> int:
+    handle = lib.axiom_session_subscribe(runtime, session_id, after_seq)
+    return check_handle(lib, handle, runtime)
+
+
+def submit_turn(lib: Any, runtime: int, session_id: int, input_json: bytes) -> int:
+    return _out_id(lib.axiom_session_submit, (runtime, session_id, input_json), lib, runtime)
+
+
+def cancel_turn(lib: Any, runtime: int, session_id: int, turn_id: int) -> None:
+    code = int(lib.axiom_session_cancel(runtime, session_id, turn_id))
+    check_code(lib, code, runtime)
+
+
+def cancel_invocation(lib: Any, runtime: int, session_id: int, invocation_id: int) -> None:
+    code = int(lib.axiom_session_cancel_invocation(runtime, session_id, invocation_id))
+    check_code(lib, code, runtime)
+
+
+def set_context(lib: Any, runtime: int, session_id: int, context: bytes | None) -> None:
+    code = int(lib.axiom_session_set_context(runtime, session_id, context))
+    check_code(lib, code, runtime)
+
+
+def export_messages(lib: Any, runtime: int, session_id: int) -> Any:
+    return _out_string(
+        lib.axiom_session_export_messages, (runtime, session_id), lib, runtime
+    )
+
+
+def poll_stream(lib: Any, stream: int, timeout_ms: int, runtime: int) -> Any | None:
+    out = ctypes.c_void_p(0)
+    code = int(lib.axiom_stream_poll(stream, timeout_ms, ctypes.byref(out)))
+    if code < 0:
+        if out.value:
+            lib.axiom_events_free(out)
+        raise read_last_error(lib, runtime, code)
+    if code == 1:
+        return None
+    if not out.value:
+        raise AxiomError("internal", "native poll returned an empty batch")
+    return take_events_output(lib, out)
+
+
+def close_stream(lib: Any, stream: int) -> None:
+    lib.axiom_stream_close(stream)
+
+
+def register_tool(lib: Any, runtime: int, spec_json: bytes) -> None:
+    code = int(lib.axiom_tool_register(runtime, spec_json))
+    check_code(lib, code, runtime)
+
+
+def unregister_tool(lib: Any, runtime: int, name: bytes) -> None:
+    code = int(lib.axiom_tool_unregister(runtime, name))
+    check_code(lib, code, runtime)
+
+
+def complete_tool(lib: Any, runtime: int, invocation_id: int, output_json: bytes) -> None:
+    code = int(lib.axiom_tool_complete(runtime, invocation_id, output_json))
+    check_code(lib, code, runtime)
+
+
+def tool_progress(lib: Any, runtime: int, invocation_id: int, delta: bytes) -> None:
+    code = int(lib.axiom_tool_progress(runtime, invocation_id, delta))
+    check_code(lib, code, runtime)
+
+
+def register_hook(lib: Any, runtime: int, config_json: bytes) -> int:
+    return _out_id(lib.axiom_hook_register, (runtime, config_json), lib, runtime)
+
+
+def unregister_hook(lib: Any, runtime: int, hook_id: int) -> None:
+    code = int(lib.axiom_hook_unregister(runtime, hook_id))
+    check_code(lib, code, runtime)
+
+
+def hook_respond(lib: Any, runtime: int, request_id: int, response_json: bytes) -> None:
+    code = int(lib.axiom_hook_respond(runtime, request_id, response_json))
+    check_code(lib, code, runtime)
+
+
+def register_action(lib: Any, runtime: int, action_json: bytes) -> None:
+    code = int(lib.axiom_action_register(runtime, action_json))
+    check_code(lib, code, runtime)
+
+
+def unregister_action(lib: Any, runtime: int, name: bytes) -> None:
+    code = int(lib.axiom_action_unregister(runtime, name))
+    check_code(lib, code, runtime)
+
+
+def register_provider_bridge(lib: Any, runtime: int, bridge_json: bytes) -> None:
+    code = int(lib.axiom_provider_register_bridge(runtime, bridge_json))
+    check_code(lib, code, runtime)
+
+
+def provider_emit(lib: Any, runtime: int, request_id: int, chunk_json: bytes) -> None:
+    code = int(lib.axiom_provider_emit(runtime, request_id, chunk_json))
+    check_code(lib, code, runtime)
+
+
+def provider_complete(
+    lib: Any, runtime: int, request_id: int, error_json: bytes | None
+) -> None:
+    code = int(lib.axiom_provider_complete(runtime, request_id, error_json))
+    check_code(lib, code, runtime)
+
+
+def set_log_callback(lib: Any, runtime: int, callback: Any | None) -> None:
+    pointer = None if callback is None else ctypes.cast(callback, ctypes.c_void_p)
+    code = int(lib.axiom_set_log_callback(runtime, pointer))
+    check_code(lib, code, runtime)
