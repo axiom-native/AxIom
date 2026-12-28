@@ -14,9 +14,11 @@ from typing import Any
 import helpers
 from axiom_agent import (
     AsyncControlledSession,
+    AsyncControlOptions,
     AsyncRuntime,
     AxiomError,
     ControlledSession,
+    ControlOptions,
     Runtime,
 )
 from helpers import ECHO_SPEC, emit_with_retry

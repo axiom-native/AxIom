@@ -4,6 +4,14 @@ from __future__ import annotations
 
 from ._handlers import AsyncToolContext, ToolContext
 from .aio import AsyncEventStream, AsyncRuntime, AsyncSession
+from .control import (
+    ApprovalRequest,
+    AsyncControlledSession,
+    AsyncControlOptions,
+    ControlledSession,
+    ControlOptions,
+    TurnOutcome,
+)
 from .errors import AxiomError
 from .runtime import EventStream, Runtime, Session
 from .types import (

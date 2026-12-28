@@ -10,6 +10,8 @@ from typing import Any, Self, cast
 
 from . import _native as native
 from ._core import _RuntimeCore, _SessionCore, _StreamCore
+from ._handlers import ToolContext
+from .control import ControlledSession, ControlOptions
 from .errors import AxiomError
 from .types import (
     ActionConfig,

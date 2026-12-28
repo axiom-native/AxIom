@@ -15,6 +15,10 @@ _SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
+import axiom_agent
+from axiom_agent import AxiomError
+from axiom_agent import _native as native
+from helpers import ensure_native_library_env
 
 
 class FakeCDLL:
