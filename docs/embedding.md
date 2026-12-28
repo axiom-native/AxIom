@@ -219,7 +219,7 @@ match session.run(TurnInput { text: "go".into(), images: Vec::new() }).await? {
     TurnOutcome::Failed { error } => show(error),
     TurnOutcome::Cancelled => {}
 }
-session.close().await?; // stops pumps, cancels pending runs, clears approval metadata
+session.close().await?; // stops pumps, cancels pending runs; registered actions remain denied
 ```
 
 - Actions are Rust tools plus approval metadata (`register_rust_action`) or host-tool specs plus
@@ -228,9 +228,11 @@ session.close().await?; // stops pumps, cancels pending runs, clears approval me
   error is denied with `permission_denied` / `denied by user`, and the turn continues.
 - `run()` resolves exactly once per turn (outcomes recorded before the waiter registered are
   returned, not lost). `close()` settles pending runs with `Cancelled`; the wrapper's approval hook
-  stays registered on the runtime (turn hooks cannot be unregistered) but denies once closed, so
-  keep the wrapper alive while its actions are in use. The underlying session keeps its committed
-  history and remains usable through plain `Runtime`/`Session` calls.
+  and action metadata stay registered on the runtime (turn hooks cannot be unregistered), so
+  registered actions remain gated after wrapper close: owned calls fail closed with
+  `permission_denied`, and direct calls through the underlying session cannot bypass the closed
+  wrapper's gates. Tools never registered as actions remain unaffected. The underlying session
+  keeps its committed history and remains usable through plain `Runtime`/`Session` calls.
 
 **Node** — `runtime.createControlledSession(config, options)` (same shape as the Rust wrapper;
 the approval handler is `options.approval: async (request) => boolean` and actions register with

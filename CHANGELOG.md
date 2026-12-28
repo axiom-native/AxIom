@@ -6,6 +6,14 @@ All notable changes to AxIom are documented here. The format follows
 `AGENTS.md` §2: wire `schema_version` and C `abi_version` evolve independently of the
 crate version; error codes are add-only.
 
+## [Unreleased]
+
+### Fixed
+
+- Rust controlled sessions now honor custom `auto_allow` lists and keep registered
+  actions denied after wrapper close (`permission_denied`), including direct calls
+  through the underlying session.
+
 ## [1.0.0] - 2026-12-25
 
 > First public release. Host hooks phase 1 only (`prompt_source`,
