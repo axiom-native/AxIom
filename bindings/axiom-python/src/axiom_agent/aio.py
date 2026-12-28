@@ -21,6 +21,7 @@ from .types import (
     HookResponse,
     JsonObject,
     JsonValue,
+    LogRecord,
     ProviderError,
     RuntimeConfig,
     SessionConfig,
@@ -443,6 +444,12 @@ class AsyncRuntime:
         await self._dispatch(
             self._core.provider_complete, request_id, error_json
         )
+
+    async def set_log_callback(
+        self, callback: Callable[[LogRecord], None] | None
+    ) -> None:
+        """Install or remove a structured log callback."""
+        await self._dispatch(self._core.set_log_callback, callback)
 
     async def _shutdown_cleanup(self) -> None:
         first_error: AxiomError | None = None

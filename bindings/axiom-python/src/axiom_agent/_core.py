@@ -8,6 +8,7 @@ private ``_TEARDOWN_PERMIT`` while the runtime is shutting down.
 
 from __future__ import annotations
 
+import json
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -16,14 +17,52 @@ from typing import Any, TypeAlias, cast
 from . import _native as native
 
 _ISOLATED_ERRORS = (Exception,)
+_CALLBACK_ERRORS = (BaseException,)
 from ._handlers import (
     AsyncExecutor,
     HandlerRegistry,
     SyncExecutor,
 )
 from .errors import AxiomError
+from .types import LogLevel, LogRecord
 
 CancelListener: TypeAlias = Callable[[int, set[int], int, int, bool], None]
+
+_LOG_LEVELS: dict[int, LogLevel] = {
+    0: "trace",
+    1: "debug",
+    2: "info",
+    3: "warn",
+    4: "error",
+}
+
+
+def _invoke_log_callback(
+    user_callback: Callable[[LogRecord], None],
+    level: int,
+    target: bytes | None,
+    message: bytes | None,
+    fields_json: bytes | None,
+) -> None:
+    """Copy native strings into a value object and isolate user exceptions."""
+    try:
+        target_text = (target or b"").decode("utf-8", "replace")
+        message_text = (message or b"").decode("utf-8", "replace")
+        try:
+            parsed = json.loads(fields_json or b"{}")
+        except _ISOLATED_ERRORS:
+            parsed = {}
+        fields = parsed if isinstance(parsed, dict) else {}
+        user_callback(
+            LogRecord(
+                level=_LOG_LEVELS.get(int(level), "error"),
+                target=target_text,
+                message=message_text,
+                fields=cast(dict[str, Any], fields),
+            )
+        )
+    except _CALLBACK_ERRORS:
+        _ = None
 
 
 class _TeardownPermit:
@@ -533,6 +572,54 @@ class _RuntimeCore:
         with self._active_call() as ptr:
             native.provider_complete(self._lib, ptr, rid, error_json)
 
+    def set_log_callback(
+        self, callback: Callable[[LogRecord], None] | None
+    ) -> None:
+        if callback is not None and not callable(callback):
+            raise AxiomError(
+                "invalid_argument", "log callback must be callable or None"
+            )
+        self._update_log_callback(callback, permit=None)
+
+    def _update_log_callback(
+        self,
+        callback: Callable[[LogRecord], None] | None,
+        *,
+        permit: _TeardownPermit | None,
+    ) -> None:
+        with self._log_callback_cond:
+            while self._log_callback_state == "updating":
+                self._log_callback_cond.wait()
+            self._log_callback_state = "updating"
+        new_ref: Callable[[LogRecord], None] | None = None
+        new_c: Any = None
+        try:
+            with self._active_call(permit) as ptr:
+                if callback is None:
+                    native.set_log_callback(self._lib, ptr, None)
+                else:
+                    new_ref = callback
+
+                    def dispatch(
+                        level: int,
+                        target: bytes | None,
+                        message: bytes | None,
+                        fields_json: bytes | None,
+                    ) -> None:
+                        _invoke_log_callback(
+                            callback, level, target, message, fields_json
+                        )
+
+                    new_c = native.LOG_CALLBACK(dispatch)
+                    native.set_log_callback(self._lib, ptr, new_c)
+            with self._log_callback_cond:
+                self._log_callback_ref = new_ref
+                self._log_callback_c = new_c
+        finally:
+            with self._log_callback_cond:
+                self._log_callback_state = "idle"
+                self._log_callback_cond.notify_all()
+
     # -- streams ------------------------------------------------------------
 
     def _stream_closed(self, stream: _StreamCore) -> None:
@@ -572,10 +659,15 @@ class _RuntimeCore:
         first_error: AxiomError | None = None
         self.shutdown_sync_executor()
         try:
+            self._update_log_callback(None, permit=_TEARDOWN_PERMIT)
+        except AxiomError as exc:
+            first_error = exc
+        try:
             with self._active_call(_TEARDOWN_PERMIT) as ptr:
                 native.shutdown_runtime(self._lib, ptr)
         except AxiomError as exc:
-            first_error = exc
+            if first_error is None:
+                first_error = exc
         with self._cond:
             while self._active > 0:
                 self._cond.wait()

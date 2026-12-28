@@ -6,6 +6,7 @@ validate, default, or convert runtime data, so new fields added within schema
 version 2 remain readable.
 """
 
+from dataclasses import dataclass
 from typing import Any, Literal, NotRequired, TypeAlias, TypedDict
 
 JsonObject: TypeAlias = dict[str, Any]
@@ -322,6 +323,16 @@ class SubagentFinishedData(TypedDict):
 
 
 LogLevel: TypeAlias = Literal["trace", "debug", "info", "warn", "error"]
+
+
+@dataclass(frozen=True, slots=True)
+class LogRecord:
+    """Structured host log record delivered on native threads."""
+
+    level: LogLevel
+    target: str
+    message: str
+    fields: JsonObject
 
 
 class DiagnosticData(TypedDict):

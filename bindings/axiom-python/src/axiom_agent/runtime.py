@@ -19,6 +19,7 @@ from .types import (
     HookResponse,
     JsonObject,
     JsonValue,
+    LogRecord,
     ProviderError,
     RuntimeConfig,
     SessionConfig,
@@ -344,6 +345,16 @@ class Runtime:
         """Complete a provider bridge request, optionally with an error."""
         error_json = None if error is None else native.encode_json(error)
         self._core.provider_complete(request_id, error_json)
+
+    def set_log_callback(
+        self, callback: Callable[[LogRecord], None] | None
+    ) -> None:
+        """Install or remove a structured log callback.
+
+        The callback runs synchronously on native threads and must return
+        quickly without calling back into the runtime.
+        """
+        self._core.set_log_callback(callback)
 
     def shutdown(self) -> None:
         """Shut down the runtime, cancel sessions, close streams, and free it."""
