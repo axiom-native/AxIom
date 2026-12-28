@@ -8,10 +8,70 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axiom_core::event::EventKind;
-use axiom_core::{ErrorCode, Result, ToolOutput, ToolSpec, TurnInput, Usage};
+use axiom_core::{ErrorCode, Event, Result, ToolOutput, ToolSpec, TurnInput, Usage};
 use axiom_runtime::host::{ActionRisk, ApprovalDecision, ApprovalRequest};
-use axiom_runtime::{ControlOptions, TurnOutcome};
+use axiom_runtime::{ControlOptions, EventStream, Session, TurnOutcome};
 use support::*;
+
+/// Subscribes to a session after a wrapper close, retrying only the transient
+/// consumer-conflict while the aborted pump releases the cursor. Bounded by a watchdog.
+async fn subscribe_after_close(session: &Session, timeout: Duration) -> EventStream {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match session.subscribe(0) {
+            Ok(stream) => return stream,
+            Err(e)
+                if e.code == ErrorCode::InvalidState
+                    && e.message == "session already has a consumer" =>
+            {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for the aborted pump to release the session consumer"
+                );
+                tokio::task::yield_now().await;
+            }
+            Err(e) => panic!("unexpected error subscribing after close: {e:?}"),
+        }
+    }
+}
+
+/// Collects events until a terminal turn event, failing on timeout.
+async fn drain_turn(pump: &mut Pump, timeout: Duration) -> Vec<Arc<Event>> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut events = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for turn terminal; seen={events:?}"
+        );
+        let event = pump.next(remaining).await;
+        let terminal = matches!(
+            event.kind,
+            EventKind::TurnCompleted(_) | EventKind::TurnFailed(_) | EventKind::TurnCancelled(_)
+        );
+        events.push(event);
+        if terminal {
+            return events;
+        }
+    }
+}
+
+fn tool_history_texts(messages: &[axiom_core::Message]) -> Vec<String> {
+    messages
+        .iter()
+        .filter(|m| m.role == axiom_core::Role::Tool)
+        .map(|m| {
+            m.content
+                .iter()
+                .filter_map(|p| match p {
+                    axiom_core::ContentPart::Text { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<String>()
+        })
+        .collect()
+}
 
 /// Approval handler that records requests and answers from a fixed decision list.
 struct RecordingApprover {
@@ -344,6 +404,349 @@ async fn auto_allow_read_bypasses_handler_and_write_denies_without_handler() {
         tool_texts[1].contains("permission_denied"),
         "write output: {}",
         tool_texts[1]
+    );
+    controlled.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_auto_allow_gates_read_actions() {
+    let provider = ScriptedProvider::new("p");
+    let runtime = runtime_with(turn_config());
+    runtime.register_provider(provider.clone()).unwrap();
+
+    provider.push(tool_items(
+        "call_r",
+        "read_tool",
+        &serde_json::json!({}),
+        1,
+        1,
+    ));
+    provider.push(text_items("done", 1, 1));
+
+    let mut prof = profile("p", "m");
+    prof.tools = Some(vec!["read_tool".into()]);
+    let approver = RecordingApprover::always(ApprovalDecision::Deny);
+    let options = ControlOptions {
+        auto_allow: vec![],
+        approval: Some(approver.clone()),
+    };
+    let controlled = runtime
+        .controlled_session(session_config(prof), options)
+        .unwrap();
+    let read_spec = ToolSpec {
+        name: "read_tool".into(),
+        description: "Read".into(),
+        parameters: serde_json::json!({"type": "object", "properties": {}}),
+    };
+    let read_tool = SimpleTool::new(read_spec, ToolOutput::success("ok"));
+    controlled
+        .register_rust_action(read_tool.clone(), "Read", ActionRisk::Read)
+        .unwrap();
+
+    let outcome = controlled
+        .run(TurnInput {
+            text: "go".into(),
+            images: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+    assert_eq!(approver.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(read_tool.calls.lock().unwrap().len(), 0);
+    let tool_texts = tool_history_texts(&controlled.export_messages());
+    assert_eq!(tool_texts.len(), 1);
+    assert!(
+        tool_texts[0].contains("permission_denied"),
+        "read output: {}",
+        tool_texts[0]
+    );
+    assert!(
+        tool_texts[0].contains("denied by user"),
+        "read output: {}",
+        tool_texts[0]
+    );
+    controlled.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_denies_default_read_action() {
+    let provider = ScriptedProvider::new("p");
+    let runtime = runtime_with(turn_config());
+    runtime.register_provider(provider.clone()).unwrap();
+
+    let mut prof = profile("p", "m");
+    prof.tools = Some(vec!["read_tool".into()]);
+    let controlled = runtime
+        .controlled_session(session_config(prof), ControlOptions::default())
+        .unwrap();
+    let read_spec = ToolSpec {
+        name: "read_tool".into(),
+        description: "Read".into(),
+        parameters: serde_json::json!({"type": "object", "properties": {}}),
+    };
+    let read_tool = SimpleTool::new(read_spec, ToolOutput::success("ok"));
+    controlled
+        .register_rust_action(read_tool.clone(), "Read", ActionRisk::Read)
+        .unwrap();
+
+    let session = controlled.session().clone();
+    controlled.close().await.unwrap();
+
+    let mut pump = Pump::new(subscribe_after_close(&session, Duration::from_secs(2)).await);
+    provider.push(tool_items(
+        "call_r",
+        "read_tool",
+        &serde_json::json!({}),
+        1,
+        1,
+    ));
+    provider.push(text_items("done", 1, 1));
+    session
+        .submit(TurnInput {
+            text: "go".into(),
+            images: Vec::new(),
+        })
+        .unwrap();
+    let events = drain_turn(&mut pump, Duration::from_secs(2)).await;
+
+    let completed = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::ToolCompleted(data) => Some(data),
+            _ => None,
+        })
+        .expect("tool.completed");
+    assert!(completed.output.is_error);
+    assert_eq!(
+        completed.output.error.as_ref().unwrap().code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(read_tool.calls.lock().unwrap().len(), 0);
+    assert!(events.iter().any(|e| matches!(
+        &e.kind,
+        EventKind::TurnCompleted(data) if data.final_message.text() == "done"
+    )));
+    let tool_texts = tool_history_texts(&session.export_messages());
+    assert!(
+        tool_texts.iter().any(|t| t.contains("permission_denied")),
+        "tool history: {tool_texts:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_denies_rust_action_through_underlying_session() {
+    let provider = ScriptedProvider::new("p");
+    let runtime = runtime_with(turn_config());
+    runtime.register_provider(provider.clone()).unwrap();
+
+    let mut prof = profile("p", "m");
+    prof.tools = Some(vec!["write_tool".into()]);
+    let controlled = runtime
+        .controlled_session(session_config(prof), ControlOptions::default())
+        .unwrap();
+    let write_spec = ToolSpec {
+        name: "write_tool".into(),
+        description: "Write".into(),
+        parameters: serde_json::json!({"type": "object", "properties": {}}),
+    };
+    let write_tool = SimpleTool::new(write_spec, ToolOutput::success("written"));
+    controlled
+        .register_rust_action(write_tool.clone(), "Write", ActionRisk::Write)
+        .unwrap();
+
+    let session = controlled.session().clone();
+    controlled.close().await.unwrap();
+
+    let mut pump = Pump::new(subscribe_after_close(&session, Duration::from_secs(2)).await);
+    provider.push(tool_items(
+        "call_w",
+        "write_tool",
+        &serde_json::json!({}),
+        1,
+        1,
+    ));
+    provider.push(text_items("done", 1, 1));
+    session
+        .submit(TurnInput {
+            text: "go".into(),
+            images: Vec::new(),
+        })
+        .unwrap();
+    let events = drain_turn(&mut pump, Duration::from_secs(2)).await;
+
+    let completed = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::ToolCompleted(data) => Some(data),
+            _ => None,
+        })
+        .expect("tool.completed");
+    assert!(completed.output.is_error);
+    assert_eq!(
+        completed.output.error.as_ref().unwrap().code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(write_tool.calls.lock().unwrap().len(), 0);
+    assert!(events.iter().any(|e| matches!(
+        &e.kind,
+        EventKind::TurnCompleted(data) if data.final_message.text() == "done"
+    )));
+    let tool_texts = tool_history_texts(&session.export_messages());
+    assert!(
+        tool_texts.iter().any(|t| t.contains("permission_denied")),
+        "tool history: {tool_texts:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_denies_host_action_before_invocation_request() {
+    let provider = ScriptedProvider::new("p");
+    let runtime = runtime_with(turn_config());
+    runtime.register_provider(provider.clone()).unwrap();
+
+    let mut prof = profile("p", "m");
+    prof.tools = Some(vec!["host_write".into()]);
+    let controlled = runtime
+        .controlled_session(session_config(prof), ControlOptions::default())
+        .unwrap();
+    let spec = ToolSpec {
+        name: "host_write".into(),
+        description: "Host write".into(),
+        parameters: serde_json::json!({"type": "object", "properties": {}}),
+    };
+    controlled
+        .register_action(spec, "Host write", ActionRisk::Write)
+        .unwrap();
+
+    let session = controlled.session().clone();
+    controlled.close().await.unwrap();
+
+    let mut pump = Pump::new(subscribe_after_close(&session, Duration::from_secs(2)).await);
+    provider.push(tool_items(
+        "call_w",
+        "host_write",
+        &serde_json::json!({}),
+        1,
+        1,
+    ));
+    provider.push(text_items("done", 1, 1));
+    session
+        .submit(TurnInput {
+            text: "go".into(),
+            images: Vec::new(),
+        })
+        .unwrap();
+    let events = drain_turn(&mut pump, Duration::from_secs(2)).await;
+
+    let completed = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::ToolCompleted(data) => Some(data),
+            _ => None,
+        })
+        .expect("tool.completed");
+    assert!(completed.output.is_error);
+    assert_eq!(
+        completed.output.error.as_ref().unwrap().code,
+        ErrorCode::PermissionDenied
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::ToolInvocationRequested(_))),
+        "denied host action must not request host invocation"
+    );
+    assert!(events.iter().any(|e| matches!(
+        &e.kind,
+        EventKind::TurnCompleted(data) if data.final_message.text() == "done"
+    )));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreign_action_routing_remains_unchanged() {
+    let provider = ScriptedProvider::new("p");
+    let runtime = runtime_with(turn_config());
+    runtime.register_provider(provider.clone()).unwrap();
+
+    let approver = RecordingApprover::always(ApprovalDecision::Allow);
+    let controlled = runtime
+        .controlled_session(
+            session_config(profile("p", "m")),
+            ControlOptions {
+                auto_allow: vec![ActionRisk::Read],
+                approval: Some(approver.clone()),
+            },
+        )
+        .unwrap();
+
+    let read_spec = ToolSpec {
+        name: "read_tool".into(),
+        description: "Read".into(),
+        parameters: serde_json::json!({"type": "object", "properties": {}}),
+    };
+    let write_spec = ToolSpec {
+        name: "write_tool".into(),
+        description: "Write".into(),
+        parameters: serde_json::json!({"type": "object", "properties": {}}),
+    };
+    let read_tool = SimpleTool::new(read_spec, ToolOutput::success("ok"));
+    let write_tool = SimpleTool::new(write_spec, ToolOutput::success("written"));
+    controlled
+        .register_rust_action(read_tool.clone(), "Read", ActionRisk::Read)
+        .unwrap();
+    controlled
+        .register_rust_action(write_tool.clone(), "Write", ActionRisk::Write)
+        .unwrap();
+
+    // Separate plain session, foreign to the controlled wrapper.
+    let mut prof = profile("p", "m");
+    prof.tools = Some(vec!["read_tool".into(), "write_tool".into()]);
+    let sid = runtime.create_session(session_config(prof)).unwrap();
+    let foreign = runtime.session(sid).unwrap();
+    let mut pump = Pump::new(foreign.subscribe(0).unwrap());
+
+    provider.push(tool_items(
+        "call_r",
+        "read_tool",
+        &serde_json::json!({}),
+        1,
+        1,
+    ));
+    provider.push(tool_items(
+        "call_w",
+        "write_tool",
+        &serde_json::json!({}),
+        1,
+        1,
+    ));
+    provider.push(text_items("done", 1, 1));
+    foreign
+        .submit(TurnInput {
+            text: "go".into(),
+            images: Vec::new(),
+        })
+        .unwrap();
+    let events = drain_turn(&mut pump, Duration::from_secs(2)).await;
+
+    let tool_texts = tool_history_texts(&foreign.export_messages());
+    assert_eq!(tool_texts.len(), 2);
+    assert!(
+        tool_texts[0].contains("ok"),
+        "foreign read output: {}",
+        tool_texts[0]
+    );
+    assert!(
+        tool_texts[1].contains("permission_denied"),
+        "foreign write output: {}",
+        tool_texts[1]
+    );
+    assert_eq!(read_tool.calls.lock().unwrap().len(), 1);
+    assert_eq!(write_tool.calls.lock().unwrap().len(), 0);
+    assert_eq!(approver.calls.load(Ordering::SeqCst), 0);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::TurnCompleted(_)))
     );
     controlled.close().await.unwrap();
 }

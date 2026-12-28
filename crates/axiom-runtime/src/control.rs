@@ -242,7 +242,14 @@ impl ControlledSession {
         let handler = Arc::new(BridgeApprovalHandler {
             shared: Arc::downgrade(&inner),
         });
-        let hook = ApprovalHook::new(handler, ApprovalPolicy::default());
+        // The outer hook must not auto-allow: every registered action has to reach the
+        // bridge so closed/ownership routing runs before the caller's own auto-allow list.
+        let hook = ApprovalHook::new(
+            handler,
+            ApprovalPolicy {
+                auto_allow: Vec::new(),
+            },
+        );
         runtime.register_turn_hook(hook.clone())?;
         let this = Self {
             session,
@@ -402,11 +409,10 @@ impl ControlledSession {
     /// through the wrapper, and settles in-flight [`run`](Self::run) futures with
     /// [`TurnOutcome::Cancelled`].
     ///
-    /// Closing is idempotent. The wrapper's approval hook stays registered on the runtime
-    /// (turn hooks cannot be unregistered) but its action metadata is cleared and all
-    /// gated calls are denied once closed; the underlying session is not deleted and its
-    /// committed history is retained. Keep the wrapper alive (or call
-    /// [`unregister_action`](Self::unregister_action)) while its actions are in use.
+    /// Closing is idempotent. The wrapper's approval hook and action metadata stay
+    /// registered on the runtime so later owned calls through the underlying session are
+    /// denied; the wrapper no longer pumps events or accepts new wrapper submissions. The
+    /// underlying session is not deleted and its committed history is retained.
     pub async fn close(&self) -> Result<()> {
         let (pending, waiters) = {
             let mut st = self.inner.state.lock().unwrap();
@@ -438,10 +444,6 @@ impl ControlledSession {
         }
         if let Some(pump) = main_pump {
             pump.abort();
-        }
-        // Clear this wrapper's approval metadata; the hook stays registered but empty.
-        for name in self.hook.action_names() {
-            self.hook.unregister_action(&name);
         }
         Ok(())
     }
@@ -520,9 +522,9 @@ fn spawn_child_pump(shared: Arc<ControlInner>, child_id: SessionId) -> Option<Ab
 /// Approval handler backing the wrapper's hook.
 ///
 /// Applies the wrapper's policy to sessions owned by the wrapper (the wrapped session and
-/// its sub-agent chain); sessions owned by other wrappers or plain sessions pass through
-/// so one wrapper never gates another consumer's tools. A dropped or closed wrapper denies
-/// its own gated calls.
+/// its sub-agent chain); foreign sessions keep the existing compatibility behavior (read
+/// actions pass through, write/destructive actions are denied). A dropped or closed
+/// wrapper denies its own gated calls.
 struct BridgeApprovalHandler {
     shared: Weak<ControlInner>,
 }
@@ -533,10 +535,19 @@ impl ApprovalHandler for BridgeApprovalHandler {
         let Some(inner) = self.shared.upgrade() else {
             return Ok(ApprovalDecision::Deny);
         };
-        let options = inner.options.clone();
-        if inner.state.lock().unwrap().closed || !owns_session(&inner, request.session_id) {
+        let closed = inner.state.lock().unwrap().closed;
+        if closed {
             return Ok(ApprovalDecision::Deny);
         }
+        if !owns_session(&inner, request.session_id) {
+            // Compatibility behavior for foreign sessions, not a new routing decision:
+            // reads pass through ungated while write/destructive calls stay denied.
+            return Ok(match request.risk {
+                ActionRisk::Read => ApprovalDecision::Allow,
+                ActionRisk::Write | ActionRisk::Destructive => ApprovalDecision::Deny,
+            });
+        }
+        let options = inner.options.clone();
         if options.auto_allow.contains(&request.risk) {
             return Ok(ApprovalDecision::Allow);
         }
