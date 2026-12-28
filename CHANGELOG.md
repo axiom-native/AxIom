@@ -6,6 +6,32 @@ All notable changes to AxIom are documented here. The format follows
 `AGENTS.md` §2: wire `schema_version` and C `abi_version` evolve independently of the
 crate version; error codes are add-only.
 
+## [Unreleased]
+
+### Added
+
+- Python host binding (`axiom-agent`, import `axiom_agent`) over the stable
+  C ABI: synchronous `Runtime`/`Session`/`EventStream`, asyncio facades
+  (`AsyncRuntime`, `AsyncSession`, `AsyncEventStream`), controlled sessions
+  with approval handlers (`ControlledSession` / `AsyncControlledSession`),
+  structured log callback, typed wire mirrors, cross-language parity runner,
+  CLI examples (`examples/python-cli/`), and platform wheels
+  (`win_amd64`, `macosx_11_0_arm64`, `manylinux_2_35_x86_64`).
+
+### Fixed
+
+- Rust controlled sessions now honor custom `auto_allow` lists and keep registered
+  actions denied after wrapper close (`permission_denied`), including direct calls
+  through the underlying session.
+- Tauri approval policy and approval channels are now scoped per window: one window's
+  `auto_allow` list or approval channel never applies to another window's requests, missing
+  per-window configuration fails closed, and window cleanup removes only that window's approval
+  state (unregistering the shared hook after the last window closes).
+- Controlled-session submission and close/cleanup are now atomic across Rust, Node, and Tauri:
+  close cancels tracked native turns (including active, queued, and in-flight submissions), Node
+  close now cancels native turns, Rust/Node `run()` waiters can no longer register after close or
+  lose terminal outcomes, and fast Tauri terminals no longer escape `axiom_run` waiters.
+
 ## [1.0.0] - 2026-12-25
 
 > First public release. Host hooks phase 1 only (`prompt_source`,

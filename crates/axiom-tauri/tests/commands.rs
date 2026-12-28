@@ -189,6 +189,64 @@ fn collect_sink() -> (
     (seen, sink)
 }
 
+/// Watches a window's event sink and completes the first host-tool invocation of `tool_name`
+/// as that window, like a real frontend answering `tool.invocation_requested`.
+fn spawn_tool_completer(
+    state: AgentState,
+    window: &'static str,
+    seen: Arc<Mutex<Vec<Arc<axiom_core::Event>>>>,
+    tool_name: &'static str,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let invocation = {
+                let events = seen.lock().unwrap();
+                events.iter().find_map(|e| match &e.kind {
+                    EventKind::ToolInvocationRequested(d) if d.tool_name == tool_name => {
+                        Some(d.invocation_id)
+                    }
+                    _ => None,
+                })
+            };
+            if let Some(invocation) = invocation {
+                state
+                    .complete_tool_for(window, invocation, ToolOutput::success("ok"))
+                    .unwrap();
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+}
+
+fn approval_risk(event: &axiom_core::Event) -> Option<&str> {
+    match &event.kind {
+        EventKind::HookRequest(data) => data
+            .payload
+            .get("approval")
+            .and_then(|approval| approval.get("risk"))
+            .and_then(serde_json::Value::as_str),
+        _ => None,
+    }
+}
+
+fn write_tool_action() -> ActionConfig {
+    ActionConfig {
+        tool: ToolSpec {
+            name: "write_tool".into(),
+            description: "Write".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"],
+                "additionalProperties": false
+            }),
+        },
+        title: "Write".into(),
+        risk: ActionRiskConfig::Write,
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn window_ownership_and_lifecycle() {
     let runtime = Runtime::new(zero_retry()).unwrap();
@@ -1583,4 +1641,603 @@ async fn run_waiters_settle_cancelled_when_session_deleted() {
     let outcome = run_handle.await.unwrap().unwrap();
     assert_eq!(outcome["status"], serde_json::json!("cancelled"));
     state.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approval_auto_allow_is_window_scoped() {
+    let runtime = Runtime::new(zero_retry()).unwrap();
+    let provider = ScriptedProvider::new("p");
+    runtime.register_provider(provider.clone()).unwrap();
+    let state = AgentState::new(runtime);
+    let sid_a = state
+        .create_for("win-a", config("p", "m", Some(vec!["write_tool"])))
+        .unwrap();
+    let sid_b = state
+        .create_for("win-b", config("p", "m", Some(vec!["write_tool"])))
+        .unwrap();
+    let hook_a = state.ensure_approval_hook("win-a").unwrap();
+    let hook_b = state.ensure_approval_hook("win-b").unwrap();
+    assert_eq!(hook_a, hook_b);
+    state
+        .register_action_for("win-a", write_tool_action())
+        .unwrap();
+    state
+        .set_auto_allow_for("win-a", vec!["write".to_owned()])
+        .unwrap();
+    state.set_auto_allow_for("win-b", vec![]).unwrap();
+    let (seen_a, sink_a) = collect_sink();
+    let (seen_b, sink_b) = collect_sink();
+    state
+        .subscribe_with_sink("win-a", sid_a, 0, sink_a)
+        .await
+        .unwrap();
+    state
+        .subscribe_with_sink("win-b", sid_b, 0, sink_b)
+        .await
+        .unwrap();
+
+    // B is not auto-allowed: its write is denied without executing the tool body.
+    provider.push(tool_items(
+        "write_tool",
+        "call_b",
+        serde_json::json!({"text": "b"}),
+    ));
+    provider.push(text_items("after-b", 1, 1));
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        state.run_for(
+            "win-b",
+            sid_b,
+            TurnInput {
+                text: "write".into(),
+                images: Vec::new(),
+            },
+        ),
+    )
+    .await
+    .expect("win-b turn timed out")
+    .unwrap();
+    assert_eq!(outcome["status"], serde_json::json!("completed"));
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            seen_b
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::ToolCompleted(d) if d.output.is_error))
+        })
+        .await
+    );
+    {
+        let events = seen_b.lock().unwrap();
+        assert!(events.iter().any(|e| approval_risk(e) == Some("write")));
+        let denied = events
+            .iter()
+            .find_map(|e| match &e.kind {
+                EventKind::ToolCompleted(d) if d.output.is_error => Some(d.output.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(denied.error.unwrap().code, ErrorCode::PermissionDenied);
+        assert!(events.iter().all(|e| !matches!(
+            &e.kind,
+            EventKind::ToolInvocationRequested(d) if d.tool_name == "write_tool"
+        )));
+    }
+
+    // Install a B approval sink; A's auto-allowed write must not forward to it.
+    let (approvals_b, approval_sink_b) = collect_sink();
+    state
+        .set_approval_sink("win-b", Some(approval_sink_b))
+        .unwrap();
+
+    provider.push(tool_items(
+        "write_tool",
+        "call_a",
+        serde_json::json!({"text": "a"}),
+    ));
+    provider.push(text_items("after-a", 1, 1));
+    let backfill = spawn_tool_completer(state.clone(), "win-a", seen_a.clone(), "write_tool");
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        state.run_for(
+            "win-a",
+            sid_a,
+            TurnInput {
+                text: "write".into(),
+                images: Vec::new(),
+            },
+        ),
+    )
+    .await
+    .expect("win-a turn timed out")
+    .unwrap();
+    backfill.await.unwrap();
+    assert_eq!(outcome["status"], serde_json::json!("completed"));
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            seen_a
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::ToolCompleted(d) if !d.output.is_error))
+        })
+        .await
+    );
+    assert!(
+        seen_a
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| approval_risk(e) == Some("write"))
+    );
+    assert!(seen_a.lock().unwrap().iter().any(
+        |e| matches!(&e.kind, EventKind::ToolInvocationRequested(d) if d.tool_name == "write_tool")
+    ));
+    assert!(approvals_b.lock().unwrap().is_empty());
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approval_prompt_and_response_stay_with_event_window() {
+    let runtime = Runtime::new(zero_retry()).unwrap();
+    let provider = ScriptedProvider::new("p");
+    runtime.register_provider(provider.clone()).unwrap();
+    let state = AgentState::new(runtime);
+    let sid_a = state
+        .create_for("win-a", config("p", "m", Some(vec!["write_tool"])))
+        .unwrap();
+    let sid_b = state
+        .create_for("win-b", config("p", "m", Some(vec!["write_tool"])))
+        .unwrap();
+    state.ensure_approval_hook("win-a").unwrap();
+    state.ensure_approval_hook("win-b").unwrap();
+    state
+        .register_action_for("win-a", write_tool_action())
+        .unwrap();
+    let (seen_a, sink_a) = collect_sink();
+    let (seen_b, sink_b) = collect_sink();
+    state
+        .subscribe_with_sink("win-a", sid_a, 0, sink_a)
+        .await
+        .unwrap();
+    state
+        .subscribe_with_sink("win-b", sid_b, 0, sink_b)
+        .await
+        .unwrap();
+    let (approvals_a, approval_sink_a) = collect_sink();
+    let (approvals_b, approval_sink_b) = collect_sink();
+    state
+        .set_approval_sink("win-a", Some(approval_sink_a))
+        .unwrap();
+    state
+        .set_approval_sink("win-b", Some(approval_sink_b))
+        .unwrap();
+
+    let sentinel = "sentinel-secret-b";
+    provider.push(tool_items(
+        "write_tool",
+        "call_b",
+        serde_json::json!({"text": sentinel}),
+    ));
+    provider.push(text_items("after-b", 1, 1));
+    state
+        .submit_for(
+            "win-b",
+            sid_b,
+            TurnInput {
+                text: "write".into(),
+                images: Vec::new(),
+            },
+        )
+        .unwrap();
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            approvals_b
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::HookRequest(_)))
+        })
+        .await
+    );
+    let request_id = approvals_b
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::HookRequest(data) => Some(data.request_id),
+            _ => None,
+        })
+        .unwrap();
+    // Only B's approval channel received the prompt; A's approval channel saw nothing,
+    // including B's tool argument sentinel.
+    assert!(approvals_a.lock().unwrap().is_empty());
+    assert!(approvals_a.lock().unwrap().iter().all(|e| {
+        !serde_json::to_string(e.as_ref())
+            .unwrap()
+            .contains(sentinel)
+    }));
+    // A cannot answer B's pending hook request; B can.
+    assert_eq!(
+        state
+            .hook_respond_for(
+                "win-a",
+                request_id,
+                HookResponse::from_result(serde_json::json!({})),
+            )
+            .err()
+            .unwrap()
+            .code,
+        ErrorCode::NotFound
+    );
+    state
+        .hook_respond_for(
+            "win-b",
+            request_id,
+            HookResponse::from_result(serde_json::json!({})),
+        )
+        .unwrap();
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            seen_b.lock().unwrap().iter().any(|e| {
+                matches!(
+                    &e.kind,
+                    EventKind::ToolInvocationRequested(d) if d.tool_name == "write_tool"
+                )
+            })
+        })
+        .await
+    );
+    let invocation = seen_b
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::ToolInvocationRequested(d) if d.tool_name == "write_tool" => {
+                Some(d.invocation_id)
+            }
+            _ => None,
+        })
+        .unwrap();
+    state
+        .complete_tool_for("win-b", invocation, ToolOutput::success("ok"))
+        .unwrap();
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            seen_b
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::TurnCompleted(_)))
+        })
+        .await
+    );
+    // A's session stream saw only its own session-created event, never B's hook prompt.
+    assert!(
+        seen_a
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|e| { e.session_id == sid_a && approval_risk(e).is_none() })
+    );
+    assert!(approvals_a.lock().unwrap().is_empty());
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approval_window_cleanup_allows_replacement_and_preserves_others() {
+    let runtime = Runtime::new(zero_retry()).unwrap();
+    let provider = ScriptedProvider::new("p");
+    runtime.register_provider(provider.clone()).unwrap();
+    let state = AgentState::new(runtime);
+    // Register the action outside any window so window cleanup keeps it available.
+    state
+        .runtime()
+        .register_action(write_tool_action())
+        .unwrap();
+    let sid_a = state
+        .create_for("win-a", config("p", "m", Some(vec!["write_tool"])))
+        .unwrap();
+    let sid_b = state
+        .create_for("win-b", config("p", "m", Some(vec!["write_tool"])))
+        .unwrap();
+    let hook_a = state.ensure_approval_hook("win-a").unwrap();
+    let hook_b = state.ensure_approval_hook("win-b").unwrap();
+    assert_eq!(hook_a, hook_b);
+    let (_seen_a, sink_a) = collect_sink();
+    state
+        .subscribe_with_sink("win-a", sid_a, 0, sink_a)
+        .await
+        .unwrap();
+    let (seen_b, sink_b) = collect_sink();
+    state
+        .subscribe_with_sink("win-b", sid_b, 0, sink_b)
+        .await
+        .unwrap();
+    state
+        .set_auto_allow_for("win-b", vec!["write".to_owned()])
+        .unwrap();
+
+    // Destroying A leaves the shared hook and B's entry intact.
+    state.cleanup_window("win-a").await;
+    assert_eq!(
+        state
+            .set_auto_allow_for("win-a", vec!["read".to_owned()])
+            .err()
+            .unwrap()
+            .code,
+        ErrorCode::NotFound
+    );
+    let hook_c = state.ensure_approval_hook("win-c").unwrap();
+    assert_eq!(hook_c, hook_b);
+    state
+        .set_auto_allow_for("win-c", vec!["write".to_owned()])
+        .unwrap();
+    let (approvals_c, approval_sink_c) = collect_sink();
+    state
+        .set_approval_sink("win-c", Some(approval_sink_c))
+        .unwrap();
+    let sid_c = state
+        .create_for("win-c", config("p", "m", Some(vec!["write_tool"])))
+        .unwrap();
+    let (seen_c, sink_c) = collect_sink();
+    state
+        .subscribe_with_sink("win-c", sid_c, 0, sink_c)
+        .await
+        .unwrap();
+
+    // B still uses its existing entry: write is auto-allowed and executes.
+    provider.push(tool_items(
+        "write_tool",
+        "call_b",
+        serde_json::json!({"text": "b"}),
+    ));
+    provider.push(text_items("after-b", 1, 1));
+    let backfill_b = spawn_tool_completer(state.clone(), "win-b", seen_b.clone(), "write_tool");
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        state.run_for(
+            "win-b",
+            sid_b,
+            TurnInput {
+                text: "write".into(),
+                images: Vec::new(),
+            },
+        ),
+    )
+    .await
+    .expect("win-b turn timed out")
+    .unwrap();
+    backfill_b.await.unwrap();
+    assert_eq!(outcome["status"], serde_json::json!("completed"));
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            seen_b
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::ToolCompleted(d) if !d.output.is_error))
+        })
+        .await
+    );
+
+    // The replacement window C installs and applies its fresh policy and sink.
+    provider.push(tool_items(
+        "write_tool",
+        "call_c",
+        serde_json::json!({"text": "c"}),
+    ));
+    provider.push(text_items("after-c", 1, 1));
+    let backfill_c = spawn_tool_completer(state.clone(), "win-c", seen_c.clone(), "write_tool");
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        state.run_for(
+            "win-c",
+            sid_c,
+            TurnInput {
+                text: "write".into(),
+                images: Vec::new(),
+            },
+        ),
+    )
+    .await
+    .expect("win-c turn timed out")
+    .unwrap();
+    backfill_c.await.unwrap();
+    assert_eq!(outcome["status"], serde_json::json!("completed"));
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            seen_c
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::ToolCompleted(d) if !d.output.is_error))
+        })
+        .await
+    );
+    assert!(approvals_c.lock().unwrap().is_empty());
+
+    // Closing the last configured window retires the shared hook; D gets a new one.
+    state.cleanup_window("win-b").await;
+    state.cleanup_window("win-c").await;
+    let hook_d = state.ensure_approval_hook("win-d").unwrap();
+    assert_ne!(hook_d, hook_b);
+    state
+        .set_auto_allow_for("win-d", vec!["read".to_owned()])
+        .unwrap();
+    let (approvals_d, approval_sink_d) = collect_sink();
+    state
+        .set_approval_sink("win-d", Some(approval_sink_d))
+        .unwrap();
+    assert!(approvals_d.lock().unwrap().is_empty());
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fast_run_terminals_never_escape_outcome_waiters() {
+    let runtime = Runtime::new(zero_retry()).unwrap();
+    let provider = ScriptedProvider::new("p");
+    runtime.register_provider(provider.clone()).unwrap();
+    let state = AgentState::new(runtime);
+    let sid = state
+        .create_for("win-a", config("p", "m", Some(vec![])))
+        .unwrap();
+    let (seen, sink) = collect_sink();
+    state
+        .subscribe_with_sink("win-a", sid, 0, sink)
+        .await
+        .unwrap();
+
+    for iteration in 0..32u64 {
+        let text = format!("reply-{iteration}");
+        provider.push(text_items(&text, iteration + 1, iteration + 2));
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            state.run_for(
+                "win-a",
+                sid,
+                TurnInput {
+                    text: "go".into(),
+                    images: Vec::new(),
+                },
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("iteration {iteration}: run_for timed out"))
+        .unwrap();
+        assert_eq!(outcome["status"], serde_json::json!("completed"));
+        assert_eq!(outcome["reason"], serde_json::json!("complete"));
+        assert_eq!(
+            outcome["usage"],
+            serde_json::json!({
+                "input_tokens": iteration + 1,
+                "output_tokens": iteration + 2
+            })
+        );
+        assert_eq!(
+            outcome["final_message"]["content"][0]["text"],
+            serde_json::json!(text)
+        );
+    }
+    assert!(
+        wait_for(Duration::from_secs(5), || {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::TurnCompleted(_)))
+                .count()
+                == 32
+        })
+        .await
+    );
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cleanup_run_admission_race_settles_or_rejects_without_orphans() {
+    for iteration in 0..24 {
+        let runtime = Runtime::new(zero_retry()).unwrap();
+        let started = Arc::new(AtomicUsize::new(0));
+        runtime
+            .register_provider(Arc::new(HangingProvider {
+                id: "hang".into(),
+                started: started.clone(),
+            }))
+            .unwrap();
+        let state = AgentState::new(runtime);
+        let sid = state
+            .create_for("win-a", config("hang", "m", Some(vec![])))
+            .unwrap();
+        let (seen, sink) = collect_sink();
+        state
+            .subscribe_with_sink("win-a", sid, 0, sink)
+            .await
+            .unwrap();
+
+        let run_state = state.clone();
+        let run_handle = tokio::spawn(async move {
+            run_state
+                .run_for(
+                    "win-a",
+                    sid,
+                    TurnInput {
+                        text: "go".into(),
+                        images: Vec::new(),
+                    },
+                )
+                .await
+        });
+        let cleanup_state = state.clone();
+        let cleanup_handle = tokio::spawn(async move {
+            cleanup_state.cleanup_window("win-a").await;
+        });
+        let run_result = tokio::time::timeout(Duration::from_secs(5), async {
+            cleanup_handle.await.expect("cleanup task");
+            run_handle.await.expect("run task")
+        })
+        .await
+        .unwrap_or_else(|_| panic!("iteration {iteration}: run/cleanup timed out"));
+
+        match &run_result {
+            Ok(outcome) => assert_eq!(
+                outcome["status"],
+                serde_json::json!("cancelled"),
+                "iteration {iteration}: admitted run must settle cancelled"
+            ),
+            Err(err) => assert_eq!(
+                err.code,
+                ErrorCode::NotFound,
+                "iteration {iteration}: cleanup must reject before admission"
+            ),
+        }
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .all(|e| !matches!(e.kind, EventKind::TurnCompleted(_))),
+            "iteration {iteration}: cleanup must never leave a completed turn"
+        );
+
+        if run_result.is_ok() {
+            let session = state.runtime().session(sid).unwrap();
+            let mut stream = session.subscribe(0).unwrap();
+            let cancelled = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match stream.next_batch().await {
+                        Ok(batch) => {
+                            for event in batch {
+                                match event.kind {
+                                    EventKind::TurnCancelled(_) => return Some(event.turn_id),
+                                    EventKind::TurnCompleted(_) | EventKind::TurnFailed(_) => {
+                                        panic!(
+                                            "iteration {iteration}: unexpected terminal {:?}",
+                                            event.kind
+                                        )
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Err(_) => return None,
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!("iteration {iteration}: timed out waiting for native TurnCancelled")
+            });
+            assert!(
+                cancelled.is_some(),
+                "iteration {iteration}: admitted turn must be cancelled"
+            );
+        } else {
+            assert_eq!(
+                started.load(Ordering::SeqCst),
+                0,
+                "iteration {iteration}: rejected run must not start provider work"
+            );
+        }
+        state.shutdown().await.unwrap();
+    }
 }

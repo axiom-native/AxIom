@@ -1,15 +1,16 @@
-// Cross-language parity: runs the same shared contract vectors through Rust, Node and C++.
+// Cross-language parity: runs the same shared contract vectors through Rust, Node, C++ and Python.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateSchema } from './lib/schema-lite.mjs';
 import { npmCommand } from './lib/npm.mjs';
+import { pythonExecutable } from './lib/python.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const contractsDir = path.join(root, 'tests/contracts');
 const outRoot = path.join(root, 'build/sdk/parity');
-const languages = ['rust', 'node', 'cpp'];
+const languages = ['rust', 'node', 'cpp', 'python'];
 
 function run(cmd, args, opts = {}) {
   // npm routes through the node binary + npm-cli.js: bare 'npm' is not
@@ -155,6 +156,8 @@ function main() {
       process.exit(1);
     }
     run('ctest', ['--test-dir', 'build/sdk', '-R', '^cpp_parity$', '--no-tests=error', '--output-on-failure']);
+    console.log('parity: running Python parity...');
+    run(pythonExecutable(), ['bindings/axiom-python/tests/parity.py', 'tests/contracts', 'build/sdk/parity/python'], { env: { ...process.env } });
   }
 
   const errors = [];

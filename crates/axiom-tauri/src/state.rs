@@ -62,8 +62,11 @@ enum AutoAction {
 
 struct ApprovalHookState {
     hook_id: HookId,
-    /// Window that registered the approval sink; approvals forward there.
-    window: String,
+    /// Per-window policy and approval sink; a missing window entry fails closed.
+    windows: HashMap<String, ApprovalWindowState>,
+}
+
+struct ApprovalWindowState {
     auto_allow: Vec<String>,
     sink: Option<Sink>,
 }
@@ -77,8 +80,6 @@ struct StateInner {
     subscriptions: HashMap<SessionId, Subscription>,
     active_turns: HashMap<SessionId, HashSet<TurnId>>,
     observer: Option<Observer>,
-    /// Terminal outcomes recorded before their `axiom_run` waiter registered.
-    run_outcomes: HashMap<TurnId, Value>,
     /// One waiter per in-flight `axiom_run` call.
     run_waiters: HashMap<TurnId, RunWaiter>,
     /// Turns submitted through `axiom_run` awaiting their terminal event,
@@ -96,6 +97,14 @@ struct StateInner {
 pub struct AgentState {
     runtime: Runtime,
     inner: Arc<Mutex<StateInner>>,
+    /// Serializes native turn admission with terminal observation and window cleanup.
+    ///
+    /// Lock order: `turn_admission` → `approval_init` (when needed) → `StateInner`.
+    /// Never hold `turn_admission` or `StateInner` across an `.await`, a child-sink
+    /// factory call, an event sink, or any other host callback.
+    turn_admission: Arc<Mutex<()>>,
+    /// Serializes approval hook registration/unregistration with its state mutations.
+    approval_init: Arc<Mutex<()>>,
 }
 
 impl AgentState {
@@ -104,6 +113,8 @@ impl AgentState {
         Self {
             runtime,
             inner: Arc::new(Mutex::new(StateInner::default())),
+            turn_admission: Arc::new(Mutex::new(())),
+            approval_init: Arc::new(Mutex::new(())),
         }
     }
 
@@ -182,33 +193,57 @@ impl AgentState {
         session_id: SessionId,
         input: TurnInput,
     ) -> Result<TurnId> {
+        let (turn_id, _) = self.submit_admitted(window, session_id, input, false)?;
+        Ok(turn_id)
+    }
+
+    /// Submits a turn under `turn_admission`; when `register_waiter` is set, installs the
+    /// `run_pending` entry and `RunWaiter` before releasing admission so a terminal event
+    /// cannot be observed before the waiter exists.
+    fn submit_admitted(
+        &self,
+        window: &str,
+        session_id: SessionId,
+        input: TurnInput,
+        register_waiter: bool,
+    ) -> Result<(TurnId, Option<oneshot::Receiver<Value>>)> {
         self.ensure_owner(window, session_id)?;
         let session = self.runtime.session(session_id)?;
-        let turn_id = session.submit(input)?;
-        let owned = {
-            let mut inner = self.lock();
+        let admission = self
+            .turn_admission
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        {
+            let inner = self.lock();
             let owned = inner
                 .owners
                 .get(&session_id)
                 .is_some_and(|owner| owner == window);
-            if owned {
-                inner
-                    .active_turns
-                    .entry(session_id)
-                    .or_default()
-                    .insert(turn_id);
+            if !owned {
+                return Err(AxiomError::not_found("session not found for this window"));
             }
-            owned
-        };
-        if !owned {
-            if let Err(err) = session.cancel(turn_id)
-                && !matches!(err.code, ErrorCode::NotFound | ErrorCode::InvalidState)
-            {
-                return Err(err);
-            }
-            return Err(AxiomError::not_found("session not found for this window"));
         }
-        Ok(turn_id)
+        let turn_id = session.submit(input)?;
+        let rx = {
+            let mut inner = self.lock();
+            inner
+                .active_turns
+                .entry(session_id)
+                .or_default()
+                .insert(turn_id);
+            if register_waiter {
+                let (tx, rx) = oneshot::channel();
+                inner
+                    .run_pending
+                    .insert(turn_id, (session_id, window.to_owned()));
+                inner.run_waiters.insert(turn_id, RunWaiter { tx });
+                Some(rx)
+            } else {
+                None
+            }
+        };
+        drop(admission);
+        Ok((turn_id, rx))
     }
 
     /// Submits a turn and resolves with its serialized outcome
@@ -220,20 +255,8 @@ impl AgentState {
         session_id: SessionId,
         input: TurnInput,
     ) -> Result<Value> {
-        let turn_id = self.submit_for(window, session_id, input)?;
-        let rx = {
-            let mut inner = self.lock();
-            if let Some(outcome) = inner.run_outcomes.remove(&turn_id) {
-                inner.run_pending.remove(&turn_id);
-                return Ok(outcome);
-            }
-            let (tx, rx) = oneshot::channel();
-            inner
-                .run_pending
-                .insert(turn_id, (session_id, window.to_owned()));
-            inner.run_waiters.insert(turn_id, RunWaiter { tx });
-            rx
-        };
+        let (_turn_id, rx) = self.submit_admitted(window, session_id, input, true)?;
+        let rx = rx.expect("run waiter requested");
         Ok(rx
             .await
             .unwrap_or(serde_json::json!({"status": "cancelled"})))
@@ -335,33 +358,45 @@ impl AgentState {
         Ok(id)
     }
 
-    /// Ensures the single shared approval hook exists and returns its id.
+    /// Ensures the single shared approval hook exists and registers this window's entry.
     ///
-    /// The hook is registered with an empty `auto_allow` so every gated call becomes a
-    /// `hook.request`; the Tauri pump answers auto-allowed risks itself (the list is
-    /// mutable via [`AgentState::set_auto_allow_for`]) and forwards the rest to the
-    /// window's approval sink. Idempotent per `AgentState`.
+    /// The runtime hook is registered once with an empty `auto_allow` so every gated call
+    /// becomes a `hook.request`; each window keeps its own auto-allow list and approval sink
+    /// (defaults: `["read"]` and no sink). Idempotent per window and does not reset an existing
+    /// window's policy or sink.
     pub fn ensure_approval_hook(&self, window: &str) -> Result<HookId> {
+        let _init = self.approval_init.lock().unwrap_or_else(|e| e.into_inner());
         {
-            let inner = self.lock();
-            if let Some(state) = &inner.approval {
-                return Ok(state.hook_id);
+            let mut inner = self.lock();
+            if let Some(state) = &mut inner.approval {
+                let hook_id = state.hook_id;
+                state
+                    .windows
+                    .entry(window.to_owned())
+                    .or_insert_with(|| ApprovalWindowState {
+                        auto_allow: vec!["read".to_owned()],
+                        sink: None,
+                    });
+                return Ok(hook_id);
             }
         }
         let hook_id = self.runtime.register_host_hook(HookConfig {
             kind: axiom_core::config::HookKind::OnToolCall,
             approval_policy: Some(axiom_core::config::ApprovalPolicyConfig { auto_allow: vec![] }),
         })?;
-        self.lock().approval = Some(ApprovalHookState {
-            hook_id,
-            window: window.to_owned(),
-            auto_allow: vec!["read".to_owned()],
-            sink: None,
-        });
+        let mut windows = HashMap::new();
+        windows.insert(
+            window.to_owned(),
+            ApprovalWindowState {
+                auto_allow: vec!["read".to_owned()],
+                sink: None,
+            },
+        );
+        self.lock().approval = Some(ApprovalHookState { hook_id, windows });
         Ok(hook_id)
     }
 
-    /// Replaces the auto-allow risk list for the shared approval hook (default `["read"]`).
+    /// Replaces the calling window's auto-allow risk list (default `["read"]`).
     pub fn set_auto_allow_for(&self, window: &str, risks: Vec<String>) -> Result<()> {
         for risk in &risks {
             if !matches!(risk.as_str(), "read" | "write" | "destructive") {
@@ -371,33 +406,31 @@ impl AgentState {
             }
         }
         let mut inner = self.lock();
-        match &mut inner.approval {
-            Some(state) if state.window == window => {
-                state.auto_allow = risks;
-                Ok(())
-            }
-            Some(_) => Err(AxiomError::not_found(
-                "approval sink owned by another window",
-            )),
-            None => Err(AxiomError::invalid_state("approval hook is not registered")),
-        }
+        let state = inner
+            .approval
+            .as_mut()
+            .ok_or_else(|| AxiomError::invalid_state("approval hook is not registered"))?;
+        let window_state = state.windows.get_mut(window).ok_or_else(|| {
+            AxiomError::not_found("approval hook not initialized for this window")
+        })?;
+        window_state.auto_allow = risks;
+        Ok(())
     }
 
-    /// Installs the approval sink (a serialized event batch sink) for the shared approval
-    /// hook. Approval `hook.request` events that are not auto-allowed are forwarded there;
-    /// the host answers them with [`AgentState::hook_respond_for`].
+    /// Installs the approval sink (a serialized event batch sink) for the calling window.
+    /// Approval `hook.request` events owned by that window that are not auto-allowed are
+    /// forwarded there; the host answers them with [`AgentState::hook_respond_for`].
     pub fn set_approval_sink(&self, window: &str, sink: Option<Sink>) -> Result<()> {
         let mut inner = self.lock();
-        match &mut inner.approval {
-            Some(state) if state.window == window => {
-                state.sink = sink;
-                Ok(())
-            }
-            Some(_) => Err(AxiomError::not_found(
-                "approval sink owned by another window",
-            )),
-            None => Err(AxiomError::invalid_state("approval hook is not registered")),
-        }
+        let state = inner
+            .approval
+            .as_mut()
+            .ok_or_else(|| AxiomError::invalid_state("approval hook is not registered"))?;
+        let window_state = state.windows.get_mut(window).ok_or_else(|| {
+            AxiomError::not_found("approval hook not initialized for this window")
+        })?;
+        window_state.sink = sink;
+        Ok(())
     }
 
     /// Registers a host action (tool plus approval metadata) owned by the calling window.
@@ -571,6 +604,10 @@ impl AgentState {
         let mut actions = Vec::new();
         let mut child_candidates: Vec<SessionId> = Vec::new();
         {
+            let _admission = self
+                .turn_admission
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let mut inner = self.lock();
             for event in batch {
                 match &event.kind {
@@ -595,13 +632,11 @@ impl AgentState {
                                         inner.active_turns.remove(&session_id);
                                     }
                                 }
-                                // Record the outcome for a pending `axiom_run` waiter.
+                                // Settle the `axiom_run` waiter registered with admission.
                                 if inner.run_pending.remove(&turn_id).is_some() {
                                     let outcome = outcome_json(&event.kind);
                                     if let Some(waiter) = inner.run_waiters.remove(&turn_id) {
                                         let _ = waiter.tx.send(outcome);
-                                    } else {
-                                        inner.run_outcomes.insert(turn_id, outcome);
                                     }
                                 }
                             }
@@ -654,13 +689,20 @@ impl AgentState {
                                 .and_then(|a| a.get("risk"))
                                 .and_then(Value::as_str)
                         {
-                            if approval.auto_allow.iter().any(|allowed| allowed == risk) {
+                            // Policy and sink come from the event's window; a missing entry
+                            // fails closed instead of inheriting another window's config.
+                            let window_state = approval.windows.get(window);
+                            if window_state.is_some_and(|state| {
+                                state.auto_allow.iter().any(|allowed| allowed == risk)
+                            }) {
                                 actions.push(AutoAction::RespondApproval {
                                     request_id: data.request_id,
                                     window: window.to_owned(),
                                     response: HookResponse::from_result(serde_json::json!({})),
                                 });
-                            } else if let Some(sink) = approval.sink.clone() {
+                            } else if let Some(sink) =
+                                window_state.and_then(|state| state.sink.clone())
+                            {
                                 actions.push(AutoAction::ForwardApproval {
                                     sink,
                                     batch: vec![Arc::clone(event)],
@@ -701,6 +743,10 @@ impl AgentState {
 
     fn revoke_session(&self, session_id: SessionId) {
         let turns = {
+            let _admission = self
+                .turn_admission
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let mut inner = self.lock();
             inner.pending.retain(|_, p| p.session_id != session_id);
             inner
@@ -726,7 +772,12 @@ impl AgentState {
 
     /// Stops every task and cancels active turns owned by a destroyed window.
     pub async fn cleanup_window(&self, window: &str) {
-        let (owned, sessions, subs, hooks, actions) = {
+        let admission = self
+            .turn_admission
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let approval_init = self.approval_init.lock().unwrap_or_else(|e| e.into_inner());
+        let (owned, sessions, subs, hooks, actions, retired_approval_hook) = {
             let mut inner = self.lock();
             let owned: Vec<SessionId> = inner
                 .owners
@@ -773,8 +824,26 @@ impl AgentState {
             for name in &actions {
                 inner.actions.remove(name);
             }
-            (owned, active, subs, hooks, actions)
+            let remove_approval = if let Some(state) = inner.approval.as_mut() {
+                state.windows.remove(window);
+                state.windows.is_empty()
+            } else {
+                false
+            };
+            let retired_approval_hook = if remove_approval {
+                inner.approval.take().map(|state| state.hook_id)
+            } else {
+                None
+            };
+            (owned, active, subs, hooks, actions, retired_approval_hook)
         };
+        if let Some(hook_id) = retired_approval_hook {
+            // Keep `approval_init` held across unregistration so a replacement window
+            // cannot register and store a new hook before this one is retired.
+            let _ = self.runtime.unregister_host_hook(hook_id);
+        }
+        drop(approval_init);
+        drop(admission);
         let _ = owned;
         for (sid, turn) in sessions {
             if let Ok(session) = self.runtime.session(sid) {
@@ -892,7 +961,6 @@ fn settle_runs(inner: &mut StateInner, session_id: SessionId) {
         if let Some(waiter) = inner.run_waiters.remove(&turn) {
             let _ = waiter.tx.send(serde_json::json!({"status": "cancelled"}));
         }
-        inner.run_outcomes.remove(&turn);
     }
 }
 

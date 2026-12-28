@@ -6,22 +6,39 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createZip, readZip, readTarGz, peExports, walkFiles } from './lib/archive.mjs';
+import { createZip, readZip, readTarGz, peExports, peMachine, walkFiles } from './lib/archive.mjs';
+import { missingAxiomSymbols, parseAxiomHeaderExports } from './lib/abi.mjs';
 import { npmCommand } from './lib/npm.mjs';
+import { pythonExecutable } from './lib/python.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const distDir = path.join(root, 'dist');
 const stageRoot = path.join(root, 'build/release-stage');
-const REQUIRED_SYMBOLS = [
-  'axiom_abi_version', 'axiom_version', 'axiom_last_error',
-  'axiom_runtime_create', 'axiom_runtime_shutdown', 'axiom_runtime_free',
-  'axiom_session_create', 'axiom_session_delete', 'axiom_session_list', 'axiom_session_subscribe',
-  'axiom_session_submit', 'axiom_session_cancel', 'axiom_session_export_messages',
-  'axiom_stream_poll', 'axiom_stream_close',
-  'axiom_tool_register', 'axiom_tool_unregister', 'axiom_tool_complete',
-  'axiom_provider_register_bridge', 'axiom_provider_emit', 'axiom_provider_complete',
-  'axiom_string_free', 'axiom_events_free', 'axiom_set_log_callback',
-];
+// REQUIRED_SYMBOLS is parsed from include/axiom/axiom.h so the ABI contract has a
+// single source of truth; add or remove exports only through cbindgen output.
+const REQUIRED_SYMBOLS = parseAxiomHeaderExports(
+  fs.readFileSync(path.join(root, 'include/axiom/axiom.h'), 'utf8'),
+);
+const PYTHON_NATIVE_NAMES = {
+  'win32-x64-msvc': 'axiom.dll',
+  'darwin-arm64': 'libaxiom.dylib',
+  'linux-x64-gnu': 'libaxiom.so.1',
+};
+const PYTHON_ARCHITECTURES = {
+  'win32-x64-msvc': 'x64',
+  'darwin-arm64': 'arm64',
+  'linux-x64-gnu': 'x86_64',
+};
+const PYTHON_DYNAMIC_IDS = {
+  'win32-x64-msvc': null,
+  'darwin-arm64': '@rpath/libaxiom.dylib',
+  'linux-x64-gnu': 'libaxiom.so.1',
+};
+const PYTHON_WHEEL_TAGS = {
+  'win32-x64-msvc': 'win_amd64',
+  'darwin-arm64': 'macosx_11_0_arm64',
+  'linux-x64-gnu': 'manylinux_2_35_x86_64',
+};
 const mode = process.argv.includes('--stage') ? 'stage' : process.argv.includes('--verify') ? 'verify' : null;
 if (!mode) {
   console.error('usage: node scripts/release.mjs --stage | --verify');
@@ -63,6 +80,337 @@ function sha256(file) {
   return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 }
 
+function readNamesJson() {
+  return JSON.parse(fs.readFileSync(path.join(root, 'release/names.json'), 'utf8'));
+}
+
+function headerExports() {
+  const text = fs.readFileSync(path.join(root, 'include/axiom/axiom.h'), 'utf8');
+  const names = new Set();
+  for (const match of text.matchAll(/AXIOM_API\s+[^;]*?\b(axiom_[a-z0-9_]+)\s*\(/g)) {
+    names.add(match[1]);
+  }
+  return names;
+}
+
+function wheelFileName(version, wheelTag) {
+  return `axiom_agent-${version}-py3-none-${wheelTag}.whl`;
+}
+
+function parseWheelHeaders(text) {
+  const headers = new Map();
+  for (const line of text.split(/\r?\n/)) {
+    if (line === '') break;
+    const colon = line.indexOf(':');
+    if (colon <= 0) continue;
+    const key = line.slice(0, colon).trim().toLowerCase();
+    const value = line.slice(colon + 1).trim();
+    if (!headers.has(key)) headers.set(key, []);
+    headers.get(key).push(value);
+  }
+  return headers;
+}
+
+function firstHeader(headers, key) {
+  const values = headers.get(key);
+  return values && values.length > 0 ? values[0] : '';
+}
+
+function splitCsvLine(line) {
+  const fields = [];
+  let current = '';
+  let quoted = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quoted) {
+      if (ch === '"' && line[i + 1] === '"') {
+        current += '"';
+        i += 1;
+      } else if (ch === '"') {
+        quoted = false;
+      } else {
+        current += ch;
+      }
+    } else if (ch === '"') {
+      quoted = true;
+    } else if (ch === ',') {
+      fields.push(current);
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  fields.push(current);
+  return fields;
+}
+
+function withTempNative(name, data, fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'axiom-wheel-native-'));
+  const file = path.join(dir, name);
+  try {
+    fs.writeFileSync(file, data);
+    return fn(file);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function pythonNativeVersion(nativeFile, expectedVersion) {
+  const out = runCapture(pythonExecutable(), [
+    '-c',
+    'import ctypes, sys\nlib = ctypes.CDLL(sys.argv[1])\nlib.axiom_version.restype = ctypes.c_char_p\nprint(lib.axiom_version().decode("utf-8"))',
+    nativeFile,
+  ]);
+  const actual = out.trim();
+  if (actual !== expectedVersion) {
+    throw new Error(`native axiom_version() ${actual} != workspace version ${expectedVersion}`);
+  }
+  return actual;
+}
+
+function verifyWheelNative(wheelPath, version, platformSuffix, wheelTag) {
+  const base = path.basename(wheelPath);
+  const entries = readZip(fs.readFileSync(wheelPath));
+  const nativeName = PYTHON_NATIVE_NAMES[platformSuffix];
+  const nativeKey = `axiom_agent/_lib/${nativeName}`;
+  const nativeBuf = entries.get(nativeKey);
+  if (!nativeBuf) throw new Error(`${base}: wheel missing ${nativeKey}`);
+  if (platformSuffix === 'win32-x64-msvc') {
+    const machine = peMachine(nativeBuf);
+    if (machine !== 0x8664) throw new Error(`${base}: axiom.dll PE machine ${machine.toString(16)} is not x64`);
+    const exports = new Set(peExports(nativeBuf));
+    const missing = REQUIRED_SYMBOLS.filter((sym) => !exports.has(sym));
+    if (missing.length > 0) throw new Error(`${base}: axiom.dll missing exports: ${missing.join(', ')}`);
+    const nativeVersion = withTempNative(nativeName, nativeBuf, (file) => pythonNativeVersion(file, version));
+    return {
+      architecture: PYTHON_ARCHITECTURES[platformSuffix],
+      symbolsComplete: true,
+      dynamicId: PYTHON_DYNAMIC_IDS[platformSuffix],
+      nativeVersion,
+    };
+  }
+  if (platformSuffix === 'linux-x64-gnu') {
+    const symbols = withTempNative(nativeName, nativeBuf, (file) =>
+      parseNmSymbols(runCapture('nm', ['-D', '--defined-only', file])));
+    const missing = REQUIRED_SYMBOLS.filter((sym) => !symbols.has(sym));
+    if (missing.length > 0) throw new Error(`${base}: libaxiom.so missing exports: ${missing.join(', ')}`);
+    const dynamic = withTempNative(nativeName, nativeBuf, (file) => runCapture('readelf', ['-d', file]));
+    if (!/\(SONAME\).*\[libaxiom\.so\.1\]/.test(dynamic)) {
+      throw new Error(`${base}: libaxiom.so.1 SONAME not found by readelf`);
+    }
+    const audit = runCapture(pythonExecutable(), ['-m', 'auditwheel', 'show', wheelPath]);
+    if (!audit.includes(wheelTag)) {
+      throw new Error(`${base}: auditwheel show did not confirm ${wheelTag}`);
+    }
+    const nativeVersion = withTempNative(nativeName, nativeBuf, (file) => pythonNativeVersion(file, version));
+    return {
+      architecture: PYTHON_ARCHITECTURES[platformSuffix],
+      symbolsComplete: true,
+      dynamicId: PYTHON_DYNAMIC_IDS[platformSuffix],
+      nativeVersion,
+      auditwheel: wheelTag,
+    };
+  }
+  if (platformSuffix === 'darwin-arm64') {
+    const symbols = withTempNative(nativeName, nativeBuf, (file) =>
+      parseNmSymbols(runCapture('nm', ['-gU', file])));
+    const missing = REQUIRED_SYMBOLS.filter((sym) => !symbols.has(sym));
+    if (missing.length > 0) throw new Error(`${base}: libaxiom.dylib missing exports: ${missing.join(', ')}`);
+    const dynamic = withTempNative(nativeName, nativeBuf, (file) => runCapture('otool', ['-D', file]));
+    if (!dynamic.includes('@rpath/libaxiom.dylib')) {
+      throw new Error(`${base}: @rpath/libaxiom.dylib install name not found by otool -D`);
+    }
+    const lipo = withTempNative(nativeName, nativeBuf, (file) => runCapture('lipo', ['-info', file]));
+    if (!/\barm64\b/.test(lipo)) throw new Error(`${base}: lipo -info did not confirm arm64`);
+    const build = withTempNative(nativeName, nativeBuf, (file) => runCapture('vtool', ['-show-build', file]));
+    const minos = /\bminos\s+([0-9.]+)/.exec(build);
+    if (!minos || minos[1] !== '11.0') {
+      throw new Error(`${base}: vtool minos ${minos ? minos[1] : '<missing>'} != 11.0`);
+    }
+    const nativeVersion = withTempNative(nativeName, nativeBuf, (file) => pythonNativeVersion(file, version));
+    return {
+      architecture: PYTHON_ARCHITECTURES[platformSuffix],
+      symbolsComplete: true,
+      dynamicId: PYTHON_DYNAMIC_IDS[platformSuffix],
+      nativeVersion,
+      minos: minos[1],
+    };
+  }
+  throw new Error(`unsupported Python wheel platform ${platformSuffix}`);
+}
+
+function validatePythonWheel(wheelPath, version, platformSuffix, names, record) {
+  const base = path.basename(wheelPath);
+  const errors = [];
+  const wheelTag = names.python.wheelTags[platformSuffix];
+  const expectedName = wheelFileName(version, wheelTag);
+  if (!wheelTag) return [`${base}: unknown platform ${platformSuffix}`];
+  if (base !== expectedName) errors.push(`${base}: expected wheel name ${expectedName}`);
+  if (!fs.existsSync(wheelPath)) return [...errors, `${base}: wheel file missing`];
+
+  if (record) {
+    if (record.wheelTag !== wheelTag) errors.push(`${base}: staging wheelTag ${record.wheelTag} != ${wheelTag}`);
+    if (record.symbolsComplete !== true) errors.push(`${base}: staging symbolsComplete is not true`);
+    if (record.architecture !== PYTHON_ARCHITECTURES[platformSuffix]) {
+      errors.push(`${base}: staging architecture ${record.architecture} != ${PYTHON_ARCHITECTURES[platformSuffix]}`);
+    }
+    if (record.dynamicId !== PYTHON_DYNAMIC_IDS[platformSuffix]) {
+      errors.push(`${base}: staging dynamicId ${record.dynamicId} != ${PYTHON_DYNAMIC_IDS[platformSuffix]}`);
+    }
+    if (record.nativeVersion !== version) {
+      errors.push(`${base}: staging nativeVersion ${record.nativeVersion} != ${version}`);
+    }
+    if (record.sha256 !== sha256(wheelPath)) {
+      errors.push(`${base}: wheel sha256 ${sha256(wheelPath)} != staging ${record.sha256}`);
+    }
+    if (platformSuffix === 'linux-x64-gnu' && record.auditwheel !== wheelTag) {
+      errors.push(`${base}: staging auditwheel ${record.auditwheel} != ${wheelTag}`);
+    }
+    if (platformSuffix === 'darwin-arm64' && record.minos !== '11.0') {
+      errors.push(`${base}: staging minos ${record.minos} != 11.0`);
+    }
+  }
+
+  let entries;
+  try {
+    entries = readZip(fs.readFileSync(wheelPath));
+  } catch (err) {
+    return [...errors, `${base}: unreadable wheel: ${err.message}`];
+  }
+  const files = [...entries.keys()].filter((name) => !name.endsWith('/'));
+  const nativeKey = `axiom_agent/_lib/${PYTHON_NATIVE_NAMES[platformSuffix]}`;
+  const distInfo = `axiom_agent-${version}.dist-info`;
+  for (const required of [`axiom_agent/__init__.py`, 'axiom_agent/_native.py', 'axiom_agent/py.typed', nativeKey]) {
+    if (!entries.has(required)) errors.push(`${base}: missing ${required}`);
+  }
+  const licenseEntries = files.filter((file) => /(^|\/)LICENSE$/.test(file));
+  if (licenseEntries.length === 0) errors.push(`${base}: missing LICENSE`);
+  const rootLicense = fs.readFileSync(path.join(root, 'LICENSE'));
+  for (const license of licenseEntries) {
+    if (!entries.get(license).equals(rootLicense)) errors.push(`${base}: ${license} differs from root LICENSE`);
+  }
+  for (const file of files) {
+    if (file.split('/').includes('..') || file.startsWith('/')) {
+      errors.push(`${base}: unsafe wheel entry ${file}`);
+      continue;
+    }
+    if (file.startsWith('axiom_agent/')) {
+      const rel = file.slice('axiom_agent/'.length);
+      if (rel === 'py.typed') continue;
+      if (rel.startsWith('_lib/')) {
+        if (rel !== `_lib/${PYTHON_NATIVE_NAMES[platformSuffix]}`) {
+          errors.push(`${base}: unexpected binary ${file}`);
+        }
+        continue;
+      }
+      if (/^[A-Za-z0-9_]+(?:\/[A-Za-z0-9_]+)*\.py$/.test(rel)
+        && !rel.split('/').some((part) => part === 'tests' || part === 'test' || part === '__pycache__')) {
+        continue;
+      }
+      errors.push(`${base}: unexpected file in wheel: ${file}`);
+      continue;
+    }
+    if (file === `${distInfo}/METADATA` || file === `${distInfo}/WHEEL` || file === `${distInfo}/RECORD`
+      || file === `${distInfo}/top_level.txt` || file === `${distInfo}/LICENSE`
+      || file === `${distInfo}/licenses/LICENSE`) {
+      continue;
+    }
+    errors.push(`${base}: unexpected top-level wheel entry: ${file}`);
+  }
+  const binaries = files.filter((file) => /\.(?:dll|dylib|so(?:\.\d+)*)$/i.test(file));
+  if (binaries.length !== 1 || binaries[0] !== nativeKey) {
+    errors.push(`${base}: wheel must contain exactly one native library ${nativeKey}, found: ${binaries.join(', ') || '<none>'}`);
+  }
+
+  const metadataBuf = entries.get(`${distInfo}/METADATA`);
+  if (!metadataBuf) errors.push(`${base}: missing ${distInfo}/METADATA`);
+  else {
+    const metadata = parseWheelHeaders(metadataBuf.toString('utf8'));
+    if (firstHeader(metadata, 'name') !== 'axiom-agent') errors.push(`${base}: METADATA Name ${firstHeader(metadata, 'name')} != axiom-agent`);
+    if (firstHeader(metadata, 'version') !== version) {
+      errors.push(`${base}: METADATA Version ${firstHeader(metadata, 'version')} != ${version}`);
+    }
+    if (firstHeader(metadata, 'requires-python') !== '>=3.11') {
+      errors.push(`${base}: METADATA Requires-Python ${firstHeader(metadata, 'requires-python')} != >=3.11`);
+    }
+    const runtimeDeps = (metadata.get('requires-dist') || []).filter(
+      (value) => !/;\s*extra\s*==\s*"/i.test(value),
+    );
+    if (runtimeDeps.length > 0) errors.push(`${base}: METADATA must not declare runtime dependencies`);
+  }
+  const wheelBuf = entries.get(`${distInfo}/WHEEL`);
+  if (!wheelBuf) errors.push(`${base}: missing ${distInfo}/WHEEL`);
+  else {
+    const wheel = parseWheelHeaders(wheelBuf.toString('utf8'));
+    if (firstHeader(wheel, 'root-is-purelib').toLowerCase() !== 'false') {
+      errors.push(`${base}: WHEEL Root-Is-Purelib != false`);
+    }
+    if (firstHeader(wheel, 'tag') !== `py3-none-${wheelTag}`) {
+      errors.push(`${base}: WHEEL Tag ${firstHeader(wheel, 'tag')} != py3-none-${wheelTag}`);
+    }
+  }
+
+  const recordBuf = entries.get(`${distInfo}/RECORD`);
+  if (!recordBuf) errors.push(`${base}: missing ${distInfo}/RECORD`);
+  else {
+    const rows = new Map();
+    for (const line of recordBuf.toString('utf8').split(/\r?\n/)) {
+      if (!line) continue;
+      const fields = splitCsvLine(line);
+      if (fields.length !== 3) {
+        errors.push(`${base}: malformed RECORD line: ${line}`);
+        continue;
+      }
+      if (rows.has(fields[0])) errors.push(`${base}: duplicate RECORD entry ${fields[0]}`);
+      rows.set(fields[0], { hash: fields[1], size: fields[2] });
+    }
+    const recordName = `${distInfo}/RECORD`;
+    const self = rows.get(recordName);
+    if (!self) errors.push(`${base}: RECORD missing itself`);
+    else if (self.hash !== '' || self.size !== '') errors.push(`${base}: RECORD self entry must have empty hash and size`);
+    for (const file of files) {
+      const row = rows.get(file);
+      if (!row) {
+        errors.push(`${base}: RECORD missing entry ${file}`);
+        continue;
+      }
+      if (file === recordName) continue;
+      const data = entries.get(file);
+      const hash = `sha256=${crypto.createHash('sha256').update(data).digest('base64url')}`;
+      if (row.hash !== hash) errors.push(`${base}: RECORD hash mismatch for ${file}`);
+      if (row.size !== String(data.length)) errors.push(`${base}: RECORD size mismatch for ${file}`);
+    }
+    for (const rowPath of rows.keys()) {
+      if (!entries.has(rowPath)) errors.push(`${base}: RECORD lists missing entry ${rowPath}`);
+    }
+  }
+  return errors;
+}
+
+function buildPythonWheel(version, platform, names) {
+  run(pythonExecutable(), ['bindings/axiom-python/scripts/build_wheel.py']);
+  const wheelTag = names.python.wheelTags[platform.suffix];
+  const wheelName = wheelFileName(version, wheelTag);
+  const src = path.join(root, 'bindings/axiom-python/dist', wheelName);
+  if (!fs.existsSync(src)) throw new Error(`Python wheel was not built: ${src}`);
+  const dest = path.join(distDir, wheelName);
+  fs.copyFileSync(src, dest);
+  const native = verifyWheelNative(dest, version, platform.suffix, wheelTag);
+  const record = {
+    sha256: sha256(dest),
+    wheelTag,
+    architecture: native.architecture,
+    symbolsComplete: true,
+    dynamicId: native.dynamicId,
+    nativeVersion: native.nativeVersion,
+    ...(native.auditwheel ? { auditwheel: native.auditwheel } : {}),
+    ...(native.minos ? { minos: native.minos } : {}),
+  };
+  const errors = validatePythonWheel(dest, version, platform.suffix, names, record);
+  if (errors.length > 0) throw new Error(errors.join('; '));
+  return { wheelName, record };
+}
+
 function parseNmSymbols(output) {
   const symbols = new Set();
   for (const rawLine of output.split(/\r?\n/)) {
@@ -80,14 +428,14 @@ function verifyNativeArtifacts(sdkTree, platform) {
   if (platform.suffix === 'win32-x64-msvc') {
     const dll = path.join(sdkTree, 'bin', 'axiom.dll');
     const exports = new Set(peExports(fs.readFileSync(dll)));
-    const missing = REQUIRED_SYMBOLS.filter((sym) => !exports.has(sym));
+    const missing = missingAxiomSymbols(REQUIRED_SYMBOLS, exports);
     if (missing.length > 0) throw new Error(`axiom.dll missing exports: ${missing.join(', ')}`);
     return { tool: 'peExports', symbolsComplete: true, dynamicId: null };
   }
   if (platform.suffix.startsWith('linux')) {
     const real = path.join(sdkTree, 'lib', `libaxiom.so.${version}`);
     const symbols = parseNmSymbols(runCapture('nm', ['-D', '--defined-only', real]));
-    const missing = REQUIRED_SYMBOLS.filter((sym) => !symbols.has(sym));
+    const missing = missingAxiomSymbols(REQUIRED_SYMBOLS, symbols);
     if (missing.length > 0) throw new Error(`libaxiom.so missing exports: ${missing.join(', ')}`);
     const dynamic = runCapture('readelf', ['-d', real]);
     if (!/\(SONAME\).*\[libaxiom\.so\.1\]/.test(dynamic)) {
@@ -98,7 +446,7 @@ function verifyNativeArtifacts(sdkTree, platform) {
   if (platform.suffix.startsWith('darwin')) {
     const dylib = path.join(sdkTree, 'lib', 'libaxiom.dylib');
     const symbols = parseNmSymbols(runCapture('nm', ['-gU', dylib]));
-    const missing = REQUIRED_SYMBOLS.filter((sym) => !symbols.has(sym));
+    const missing = missingAxiomSymbols(REQUIRED_SYMBOLS, symbols);
     if (missing.length > 0) throw new Error(`libaxiom.dylib missing exports: ${missing.join(', ')}`);
     const dynamic = runCapture('otool', ['-D', dylib]);
     if (!dynamic.includes('@rpath/libaxiom.dylib')) {
@@ -126,7 +474,7 @@ function copyTree(src, dst, skip = new Set()) {
 }
 
 function checkVersionConsistency(version) {
-  const names = JSON.parse(fs.readFileSync(path.join(root, 'release/names.json'), 'utf8'));
+  const names = readNamesJson();
   const pkg = JSON.parse(fs.readFileSync(path.join(root, 'bindings/axiom-napi/package.json'), 'utf8'));
   if (pkg.version !== version) throw new Error(`npm main version ${pkg.version} != ${version}`);
   if (pkg.name !== names.npm.main) throw new Error(`npm main name ${pkg.name} != names.json ${names.npm.main}`);
@@ -144,6 +492,44 @@ function checkVersionConsistency(version) {
     if (!toml.includes(`name = "${name}"`)) throw new Error(`crate name mismatch in axiom-${dir}`);
     if (!toml.includes('version.workspace = true')) throw new Error(`crate axiom-${dir} must inherit workspace version`);
   }
+  const pythonMeta = names.python;
+  if (!pythonMeta || pythonMeta.distribution !== 'axiom-agent' || pythonMeta.import !== 'axiom_agent') {
+    throw new Error('names.json python distribution/import mismatch');
+  }
+  if (!Array.isArray(names.candidates?.python) || names.candidates.python.length !== 1 || names.candidates.python[0] !== 'axiom-agent') {
+    throw new Error('names.json candidates.python must be ["axiom-agent"]');
+  }
+  for (const [suffix, wheelTag] of Object.entries(PYTHON_WHEEL_TAGS)) {
+    if (!pythonMeta.wheelTags || pythonMeta.wheelTags[suffix] !== wheelTag) {
+      throw new Error(`names.json python wheelTag for ${suffix} must be ${wheelTag}`);
+    }
+  }
+  const pyprojectPath = path.join(root, 'bindings/axiom-python/pyproject.toml');
+  if (!fs.existsSync(pyprojectPath)) throw new Error('bindings/axiom-python/pyproject.toml missing');
+  const pyproject = fs.readFileSync(pyprojectPath, 'utf8');
+  const pyVersion = /^version\s*=\s*"([^"]+)"/m.exec(pyproject);
+  if (!pyVersion || pyVersion[1] !== version) {
+    throw new Error(`pyproject version ${pyVersion ? pyVersion[1] : '<missing>'} != ${version}`);
+  }
+  if (!/^name\s*=\s*"axiom-agent"/m.test(pyproject)) throw new Error('pyproject name must be axiom-agent');
+  if (!/^requires-python\s*=\s*">=3\.11"/m.test(pyproject)) throw new Error('pyproject requires-python must be >=3.11');
+  if (!/^dependencies\s*=\s*\[\s*\]/m.test(pyproject)) throw new Error('pyproject dependencies must be empty');
+  const initPath = path.join(root, 'bindings/axiom-python/src/axiom_agent/__init__.py');
+  const initVersion = /^__version__\s*=\s*"([^"]+)"/m.exec(fs.readFileSync(initPath, 'utf8'));
+  if (!initVersion || initVersion[1] !== version) {
+    throw new Error(`axiom_agent.__version__ ${initVersion ? initVersion[1] : '<missing>'} != ${version}`);
+  }
+  const pyLicense = path.join(root, 'bindings/axiom-python/LICENSE');
+  if (!fs.existsSync(pyLicense) || !fs.readFileSync(pyLicense).equals(fs.readFileSync(path.join(root, 'LICENSE')))) {
+    throw new Error('bindings/axiom-python/LICENSE must match root LICENSE');
+  }
+  const header = headerExports();
+  const required = new Set(REQUIRED_SYMBOLS);
+  const missing = REQUIRED_SYMBOLS.filter((sym) => !header.has(sym));
+  const extra = [...header].filter((sym) => !required.has(sym));
+  if (missing.length > 0 || extra.length > 0) {
+    throw new Error(`REQUIRED_SYMBOLS drift from include/axiom/axiom.h (missing: ${missing.join(', ') || 'none'}; extra: ${extra.join(', ') || 'none'})`);
+  }
 }
 
 function ensureSdkBuilt() {
@@ -159,7 +545,7 @@ function ensureSdkBuilt() {
 function stage() {
   const version = readWorkspaceVersion();
   checkVersionConsistency(version);
-  run(process.execPath, ['scripts/names.mjs', '--check']);
+  run(process.execPath, ['scripts/names.mjs', '--check', '--rehearsal']);
   run('cargo', ['run', '-q', '-p', 'axiom-agent-core', '--example', 'export_schema', '--', '--check']);
   ensureSdkBuilt();
   const packageArgs = ['package', '--workspace', '--exclude', 'axiom-napi', '--locked', '--allow-dirty'];
@@ -219,13 +605,16 @@ function stage() {
   if (!fs.existsSync(platformTgzSrc)) throw new Error(`platform tarball missing: ${platformTgzSrc}`);
   fs.copyFileSync(platformTgzSrc, path.join(distDir, platformTgzName));
 
+  // Python wheel for the current platform, with native export/identifier checks.
+  const pythonWheel = buildPythonWheel(version, platform, names);
+
   // Schemas, docs, examples for auditability.
   fs.mkdirSync(path.join(distDir, 'schema'), { recursive: true });
   for (const f of ['config.v1.json', 'events.v1.json', 'config.v2.json', 'events.v2.json']) fs.copyFileSync(path.join(root, 'schema', f), path.join(distDir, 'schema', f));
   fs.copyFileSync(path.join(root, 'crates/axiom-capi/ABI.md'), path.join(distDir, 'ABI.md'));
   fs.copyFileSync(path.join(root, 'docs/embedding.md'), path.join(distDir, 'embedding.md'));
-  const exampleSkip = new Set(['node_modules', 'target', 'dist', 'gen', 'build', 'package-lock.json']);
-  for (const example of ['electron', 'tauri', 'qt']) {
+  const exampleSkip = new Set(['node_modules', 'target', 'dist', 'gen', 'build', 'package-lock.json', '__pycache__', '.ruff_cache']);
+  for (const example of ['electron', 'tauri', 'qt', 'python-cli']) {
     const src = path.join(root, 'examples', example);
     if (fs.existsSync(src)) copyTree(src, path.join(distDir, 'examples', example), exampleSkip);
   }
@@ -239,6 +628,8 @@ function stage() {
     npmPlatformTarball: platformTgzName,
     crates: ['axiom-agent-core', 'axiom-agent-providers', 'axiom-agent-runtime', 'axiom-agent-capi', 'axiom-agent-tauri'].map((n) => `${n}-${version}.crate`),
     nativeVerification,
+    pythonWheel: pythonWheel.wheelName,
+    pythonWheelVerification: pythonWheel.record,
   };
   fs.writeFileSync(path.join(distDir, `staging-${platform.suffix}.json`), JSON.stringify(manifest, null, 2) + '\n');
 
@@ -317,6 +708,34 @@ function verifyStagedTree() {
       check(Boolean(nv && nv.dynamicId === expectedId),
         `${manifest.platform}: native dynamic identifier verification missing (${expectedId})`);
     }
+    check(Object.hasOwn(PYTHON_NATIVE_NAMES, manifest.platform), `${manifest.platform}: unsupported Python wheel platform`);
+    const pv = manifest.pythonWheelVerification;
+    check(Boolean(pv && typeof pv === 'object' && !Array.isArray(pv)), `${manifest.platform}: pythonWheelVerification missing`);
+    const wheelName = manifest.pythonWheel;
+    check(typeof wheelName === 'string' && wheelName.endsWith('.whl') && path.basename(wheelName) === wheelName,
+      `${manifest.platform}: pythonWheel missing or not a wheel filename`);
+    if (typeof wheelName === 'string' && path.basename(wheelName) === wheelName) {
+      const wheelPath = path.join(distDir, wheelName);
+      if (!fs.existsSync(wheelPath)) errors.push(`${manifest.platform}: missing Python wheel ${wheelName}`);
+      else if (Object.hasOwn(PYTHON_NATIVE_NAMES, manifest.platform)) {
+        for (const error of validatePythonWheel(wheelPath, version, manifest.platform, names, pv || {})) {
+          errors.push(`${manifest.platform}: ${error}`);
+        }
+      }
+    }
+  }
+  const manifestPlatforms = manifests.map((manifest) => manifest.platform);
+  if (new Set(manifestPlatforms).size !== manifestPlatforms.length) {
+    errors.push(`duplicate staging manifest platform: ${manifestPlatforms.join(', ')}`);
+  }
+  if (manifests.length !== 1) {
+    for (const suffix of Object.keys(PYTHON_WHEEL_TAGS)) {
+      check(manifestPlatforms.includes(suffix), `merged staging set missing Python wheel manifest for ${suffix}`);
+    }
+  }
+  const declaredWheels = new Set(manifests.map((manifest) => manifest.pythonWheel).filter(Boolean));
+  for (const { rel } of distFiles) {
+    if (rel.endsWith('.whl')) check(declaredWheels.has(rel), `Python wheel not declared in any staging manifest: ${rel}`);
   }
 
   // Rust crates: name/version inside package/Cargo.toml.
@@ -427,7 +846,9 @@ function verifyStagedTree() {
       else {
         try {
           const exports = new Set(peExports(dll));
-          for (const sym of REQUIRED_SYMBOLS) check(exports.has(sym), `${manifest.sdkArchive}: DLL missing export ${sym}`);
+          for (const sym of missingAxiomSymbols(REQUIRED_SYMBOLS, exports)) {
+            errors.push(`${manifest.sdkArchive}: DLL missing export ${sym}`);
+          }
         } catch (err) { errors.push(`${manifest.sdkArchive}: export check failed: ${err.message}`); }
       }
       check(normalized.has('lib/axiom.lib') && normalized.has('lib/axiom_static.lib'), `${manifest.sdkArchive}: missing Windows libraries`);

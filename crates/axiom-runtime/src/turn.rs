@@ -923,6 +923,13 @@ async fn run_provider_attempt(
     let mut attempt_error: Option<ProviderError> = None;
     match stream_result {
         Err(error) => {
+            // Cancellation can become visible after the biased select polled its cancel
+            // branch but while `stream_chat` was being polled, so the provider may return
+            // a cancellation error before the select observes the token. Preserve the
+            // cancellation outcome instead of turning it into a provider failure or retry.
+            if state.cancel.is_cancelled() {
+                return Err(AttemptFailure::Cancelled);
+            }
             attempt_error = Some(error);
         }
         Ok(mut chunk_stream) => loop {

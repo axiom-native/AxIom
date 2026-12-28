@@ -137,6 +137,13 @@ export function readTarGz(buf) {
   return map;
 }
 
+export function peMachine(buf) {
+  if (buf.readUInt16LE(0) !== 0x5a4d) throw new Error('not a PE file');
+  const peOff = buf.readUInt32LE(0x3c);
+  if (buf.readUInt32LE(peOff) !== 0x00004550) throw new Error('bad PE signature');
+  return buf.readUInt16LE(peOff + 4);
+}
+
 export function peExports(buf) {
   if (buf.readUInt16LE(0) !== 0x5a4d) throw new Error('not a PE file');
   const peOff = buf.readUInt32LE(0x3c);
