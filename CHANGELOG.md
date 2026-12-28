@@ -17,6 +17,10 @@ crate version; error codes are add-only.
   `auto_allow` list or approval channel never applies to another window's requests, missing
   per-window configuration fails closed, and window cleanup removes only that window's approval
   state (unregistering the shared hook after the last window closes).
+- Controlled-session submission and close/cleanup are now atomic across Rust, Node, and Tauri:
+  close cancels tracked native turns (including active, queued, and in-flight submissions), Node
+  close now cancels native turns, Rust/Node `run()` waiters can no longer register after close or
+  lose terminal outcomes, and fast Tauri terminals no longer escape `axiom_run` waiters.
 
 ## [1.0.0] - 2026-12-25
 
