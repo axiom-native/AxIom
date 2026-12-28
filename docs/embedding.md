@@ -18,7 +18,7 @@ driving the language binding directly.
 |---|---|---|
 | Rust | `axiom_runtime::Runtime`, `Session`, `EventStream`, `ControlledSession` | [Quickstart](#quickstart-built-in-providers-and-handler-tools), [Rust embedding](#rust-embedding) (bridge, for tests), [CLI hosts](#cli-hosts), [Controlled sessions](#controlled-sessions-approvals-and-outcome-style-runs), [Qt kit](#qt6-c-kit) |
 | TypeScript / JavaScript | npm `@axiom-native/agent`: `AgentRuntime`, `Session`, `ControlledSession`, async event iterators | [Quickstart](#quickstart-built-in-providers-and-handler-tools), [Node and TypeScript](#node-and-typescript) (Node CLI recipe), [Electron kit](#electron-node-typescript-kit), [Tauri kit](#tauri-v2-rust-kit) |
-| Python | `axiom_agent`: `Runtime`, `AsyncRuntime`, `ControlledSession`, `AsyncControlledSession` | Python services, scripts, and CLI tools | [Quickstart](#quickstart-built-in-providers-and-handler-tools), [Python](#python) |
+| Python | `axiom_agent`: `Runtime`, `AsyncRuntime`, `ControlledSession`, `AsyncControlledSession` | [Quickstart](#quickstart-built-in-providers-and-handler-tools), [Python](#python) (services, scripts, CLI tools) |
 | C++17 | `axiom::Runtime`, `axiom::Session`, `axiom::EventStream`, `axiom::Result<T>` over the C ABI | [C ABI and C++](#c-abi-and-c) (headless), [Qt kit](#qt6-c-kit) |
 | C ABI | `axiom_runtime_create`, `axiom_session_*`, `axiom_stream_*`, `axiom_tool_*`, `axiom_hook_*`, `axiom_action_*`, `axiom_provider_*` | [C ABI and C++](#c-abi-and-c); any language via FFI, including the Qt kit |
 
@@ -530,6 +530,18 @@ def emit_with_retry(rt, request_id, chunk):
 
 with Runtime({}) as rt:
     rt.register_provider_bridge({"id": "script"})
+    rt.register_host_tool(
+        {
+            "name": "echo",
+            "description": "Echo the provided text",
+            "parameters": {
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"],
+                "additionalProperties": False,
+            },
+        }
+    )
     session = rt.create_session(
         {"profile": {"provider_id": "script", "model": "fixture", "tools": ["echo"]}}
     )
@@ -565,6 +577,8 @@ with Runtime({}) as rt:
 Async equivalent (`AsyncRuntime` / `AsyncSession` / `AsyncEventStream`):
 
 ```python
+from axiom_agent import AsyncRuntime
+
 async with AsyncRuntime({}) as rt:
     await rt.register_provider_bridge({"id": "script"})
     session = await rt.create_session(
