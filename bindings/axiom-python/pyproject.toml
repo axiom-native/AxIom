@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "axiom-agent"
 version = "1.0.0"
 description = "AxIom Python host binding over the stable C ABI"
+readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
 dependencies = []

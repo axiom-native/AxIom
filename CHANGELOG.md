@@ -8,6 +8,16 @@ crate version; error codes are add-only.
 
 ## [Unreleased]
 
+### Added
+
+- Python host binding (`axiom-agent`, import `axiom_agent`) over the stable
+  C ABI: synchronous `Runtime`/`Session`/`EventStream`, asyncio facades
+  (`AsyncRuntime`, `AsyncSession`, `AsyncEventStream`), controlled sessions
+  with approval handlers (`ControlledSession` / `AsyncControlledSession`),
+  structured log callback, typed wire mirrors, cross-language parity runner,
+  CLI examples (`examples/python-cli/`), and platform wheels
+  (`win_amd64`, `macosx_11_0_arm64`, `manylinux_2_35_x86_64`).
+
 ### Fixed
 
 - Rust controlled sessions now honor custom `auto_allow` lists and keep registered
