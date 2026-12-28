@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .aio import AsyncEventStream, AsyncRuntime, AsyncSession
 from .errors import AxiomError
 from .runtime import EventStream, Runtime, Session
 from .types import (
@@ -98,6 +99,9 @@ __all__ = [
     "AgentProfile",
     "ApprovalMetadata",
     "ApprovalPolicyConfig",
+    "AsyncEventStream",
+    "AsyncRuntime",
+    "AsyncSession",
     "AxiomError",
     "AxiomErrorShape",
     "AxiomEvent",
