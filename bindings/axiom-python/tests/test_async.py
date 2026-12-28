@@ -15,7 +15,6 @@ from axiom_agent import (
     AsyncSession,
     AxiomError,
 )
-from axiom_agent.aio import _NO_PENDING
 
 PROFILE: dict[str, Any] = {
     "provider_id": "script",
@@ -211,25 +210,32 @@ class AsyncRuntimeTestCase(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await waiter
         self.assertTrue(stream._worker_active)
-        with self.assertRaises(AxiomError) as ctx2:
-            await stream.__anext__()
-        self.assertEqual(ctx2.exception.code, "invalid_state")
 
-        # Publish an event before the 50ms poll worker times out.
+        # The cancelled waiter released its claim: the replacement caller
+        # attaches to the in-flight worker and receives the next event.
         await session.submit({"text": "pending"})
-        for _ in range(500):
-            if not stream._worker_active and stream._pending is not _NO_PENDING:
-                break
-            await asyncio.sleep(0.001)
-        self.assertFalse(stream._worker_active)
-        self.assertIsNot(stream._pending, _NO_PENDING)
-
-        # The pending batch is consumed by the next __anext__, not dropped.
         event = await asyncio.wait_for(stream.__anext__(), 5.0)
         self.assertEqual(event["seq"], 2)
         self.assertEqual(event["type"], "turn.started")
         await asyncio.wait_for(rt.shutdown(), 5.0)
         await stream.aclose()
+
+    async def test_wait_for_timeout_retry_does_not_raise_in_flight_poll(
+        self,
+    ) -> None:
+        rt = await self._new_runtime()
+        session = await rt.create_session({"profile": PROFILE})
+        stream = session.events(0)
+        first = await asyncio.wait_for(stream.__anext__(), 5.0)
+        self.assertEqual(first["seq"], 1)
+        for _ in range(4):
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(stream.__anext__(), 0.01)
+        await session.submit({"text": "after"})
+        event = await asyncio.wait_for(stream.__anext__(), 5.0)
+        self.assertEqual(event["type"], "turn.started")
+        await stream.aclose()
+        await asyncio.wait_for(rt.shutdown(), 5.0)
 
     async def test_aclose_waits_for_worker_after_waiter_cancelled(self) -> None:
         rt = await self._new_runtime()
