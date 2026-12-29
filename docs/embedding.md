@@ -491,8 +491,9 @@ rules live under [GUI integration kits](#gui-integration-kits).
 
 ## Python
 
-Build and test the binding (Python >= 3.11; `build_wheel.py` runs the Cargo release build for the C
-ABI library first):
+Install from PyPI with `pip install axiom-native` (import `axiom_agent`); each GitHub Release also
+attaches the platform wheels. Build and test the binding (Python >= 3.11; `build_wheel.py` runs the
+Cargo release build for the C ABI library first):
 
 ```sh
 ruff check bindings/axiom-python examples/python-cli

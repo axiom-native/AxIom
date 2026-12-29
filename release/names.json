@@ -21,7 +21,7 @@
       "axiom-agent-tauri"
     ],
     "python": [
-      "axiom-agent"
+      "axiom-native"
     ]
   },
   "scopeAuthorization": {
@@ -45,7 +45,7 @@
     "axiom-tauri": "axiom-agent-tauri"
   },
   "python": {
-    "distribution": "axiom-agent",
+    "distribution": "axiom-native",
     "import": "axiom_agent",
     "wheelTags": {
       "win32-x64-msvc": "win_amd64",

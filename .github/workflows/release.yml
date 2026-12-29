@@ -14,8 +14,29 @@ permissions:
   contents: read
 
 jobs:
+  version-check:
+    name: version-check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Verify lockstep versions, tag, and release changelog
+        shell: bash
+        run: |
+          node scripts/version.mjs --check
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            VERSION="$(node scripts/version.mjs --print-version)"
+            test "$GITHUB_REF_NAME" = "v$VERSION"
+            node scripts/version.mjs --check --release
+          fi
+
   stage:
     name: stage-${{ matrix.platform }}
+    needs: version-check
     strategy:
       fail-fast: false
       matrix:
@@ -75,7 +96,7 @@ jobs:
           python bindings/axiom-python/scripts/build_wheel.py
           python -m venv build/python-wheel-venv
           if [ "$RUNNER_OS" = "Windows" ]; then VENV_PY="$PWD/build/python-wheel-venv/Scripts/python.exe"; else VENV_PY="$PWD/build/python-wheel-venv/bin/python"; fi
-          "$VENV_PY" -m pip install --no-index --find-links bindings/axiom-python/dist axiom-agent
+          "$VENV_PY" -m pip install --no-index --find-links bindings/axiom-python/dist axiom-native
           unset PYTHONPATH AXIOM_LIBRARY_PATH
           "$VENV_PY" -c 'import sys; from pathlib import Path; import axiom_agent; import axiom_agent._native as native; root=Path(sys.prefix).resolve(); assert Path(axiom_agent.__file__).resolve().is_relative_to(root); assert Path(native.load_library()._name).resolve().is_relative_to(root)'
           SMOKE_DIR="$(mktemp -d)"
@@ -126,6 +147,7 @@ jobs:
 
   fetch-macos-stage:
     name: fetch-macos-universal-stage
+    needs: version-check
     runs-on: ubuntu-latest
     permissions:
       contents: read

@@ -86,7 +86,7 @@ clippy 以及完整的跨语言契约一致性测试套件（Rust、Node、C++�
 |---|---|---|
 | Rust | `axiom_runtime::Runtime` | 原生 Rust 服务、自定义 Agent 与 CLI 工具 |
 | Node / TypeScript | `AgentRuntime`、`Session`、异步事件迭代器(`@axiom-native/agent`) | Node 服务、CLI 工具与沙箱化 Electron 应用 |
-| Python | `Runtime`、`AsyncRuntime`、受控会话(`axiom-agent`) | Python 服务、脚本与 CLI 工具 |
+| Python | `Runtime`、`AsyncRuntime`、受控会话(`axiom-native`) | Python 服务、脚本与 CLI 工具 |
 | C++17 | `axiom::Runtime`、`axiom::Session`、`axiom::EventStream` | 原生 C++ 宿主、CMake 工程与无界面进程 |
 | C ABI | `libaxiom` + `include/axiom/axiom.h` | C 及其他语言运行时(FFI) |
 | Qt6 套件 | `AxiomClient`,队列信号与线程池工具执行 | Qt 桌面应用 |
@@ -121,11 +121,13 @@ npm install @axiom-native/agent
 
 平台子包布局与 Electron 沙箱规则见 [Node 绑定 README](bindings/axiom-napi/README.md)。
 
-Python 宿主安装随每个 GitHub Release 附带的平台 wheel（wheel 内已打包原生库；需要 Python >= 3.11）：
+Python 宿主从 PyPI 安装绑定包（wheel 内已打包原生库；需要 Python >= 3.11）：
 
 ```sh
-pip install axiom_agent-<version>-py3-none-<platform>.whl
+pip install axiom-native
 ```
+
+每个 GitHub Release 也附带平台 wheel（`axiom_native-<version>-py3-none-<platform>.whl`）。
 
 同步与 asyncio API 见 [Python 绑定 README](bindings/axiom-python/README.md)。
 

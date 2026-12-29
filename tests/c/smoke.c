@@ -10,6 +10,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef AXIOM_EXPECTED_VERSION
+#define AXIOM_EXPECTED_VERSION ""
+#endif
+
 #define CHECK(cond)                                                              \
     do {                                                                         \
         if (!(cond)) {                                                           \
@@ -97,7 +101,7 @@ static void emit(axiom_runtime_t *rt, uint64_t request_id, const char *chunk) {
 
 int main(void) {
     CHECK(axiom_abi_version() == 1);
-    CHECK(strcmp(axiom_version(), "1.0.0") == 0);
+    CHECK(strcmp(axiom_version(), AXIOM_EXPECTED_VERSION) == 0);
 
     axiom_runtime_t *rt = axiom_runtime_create("{}");
     CHECK(rt != NULL);

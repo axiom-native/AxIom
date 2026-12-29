@@ -93,8 +93,12 @@ function headerExports() {
   return names;
 }
 
-function wheelFileName(version, wheelTag) {
-  return `axiom_agent-${version}-py3-none-${wheelTag}.whl`;
+function pythonWheelPrefix(names) {
+  return names.python.distribution.replace(/[-_.]+/g, '_');
+}
+
+function wheelFileName(names, version, wheelTag) {
+  return `${pythonWheelPrefix(names)}-${version}-py3-none-${wheelTag}.whl`;
 }
 
 function parseWheelHeaders(text) {
@@ -243,7 +247,7 @@ function validatePythonWheel(wheelPath, version, platformSuffix, names, record) 
   const base = path.basename(wheelPath);
   const errors = [];
   const wheelTag = names.python.wheelTags[platformSuffix];
-  const expectedName = wheelFileName(version, wheelTag);
+  const expectedName = wheelFileName(names, version, wheelTag);
   if (!wheelTag) return [`${base}: unknown platform ${platformSuffix}`];
   if (base !== expectedName) errors.push(`${base}: expected wheel name ${expectedName}`);
   if (!fs.existsSync(wheelPath)) return [...errors, `${base}: wheel file missing`];
@@ -279,7 +283,7 @@ function validatePythonWheel(wheelPath, version, platformSuffix, names, record) 
   }
   const files = [...entries.keys()].filter((name) => !name.endsWith('/'));
   const nativeKey = `axiom_agent/_lib/${PYTHON_NATIVE_NAMES[platformSuffix]}`;
-  const distInfo = `axiom_agent-${version}.dist-info`;
+  const distInfo = `${pythonWheelPrefix(names)}-${version}.dist-info`;
   for (const required of [`axiom_agent/__init__.py`, 'axiom_agent/_native.py', 'axiom_agent/py.typed', nativeKey]) {
     if (!entries.has(required)) errors.push(`${base}: missing ${required}`);
   }
@@ -326,7 +330,7 @@ function validatePythonWheel(wheelPath, version, platformSuffix, names, record) 
   if (!metadataBuf) errors.push(`${base}: missing ${distInfo}/METADATA`);
   else {
     const metadata = parseWheelHeaders(metadataBuf.toString('utf8'));
-    if (firstHeader(metadata, 'name') !== 'axiom-agent') errors.push(`${base}: METADATA Name ${firstHeader(metadata, 'name')} != axiom-agent`);
+    if (firstHeader(metadata, 'name') !== names.python.distribution) errors.push(`${base}: METADATA Name ${firstHeader(metadata, 'name')} != ${names.python.distribution}`);
     if (firstHeader(metadata, 'version') !== version) {
       errors.push(`${base}: METADATA Version ${firstHeader(metadata, 'version')} != ${version}`);
     }
@@ -390,7 +394,7 @@ function validatePythonWheel(wheelPath, version, platformSuffix, names, record) 
 function buildPythonWheel(version, platform, names) {
   run(pythonExecutable(), ['bindings/axiom-python/scripts/build_wheel.py']);
   const wheelTag = names.python.wheelTags[platform.suffix];
-  const wheelName = wheelFileName(version, wheelTag);
+  const wheelName = wheelFileName(names, version, wheelTag);
   const src = path.join(root, 'bindings/axiom-python/dist', wheelName);
   if (!fs.existsSync(src)) throw new Error(`Python wheel was not built: ${src}`);
   const dest = path.join(distDir, wheelName);
@@ -493,11 +497,11 @@ function checkVersionConsistency(version) {
     if (!toml.includes('version.workspace = true')) throw new Error(`crate axiom-${dir} must inherit workspace version`);
   }
   const pythonMeta = names.python;
-  if (!pythonMeta || pythonMeta.distribution !== 'axiom-agent' || pythonMeta.import !== 'axiom_agent') {
+  if (!pythonMeta || pythonMeta.distribution !== 'axiom-native' || pythonMeta.import !== 'axiom_agent') {
     throw new Error('names.json python distribution/import mismatch');
   }
-  if (!Array.isArray(names.candidates?.python) || names.candidates.python.length !== 1 || names.candidates.python[0] !== 'axiom-agent') {
-    throw new Error('names.json candidates.python must be ["axiom-agent"]');
+  if (!Array.isArray(names.candidates?.python) || names.candidates.python.length !== 1 || names.candidates.python[0] !== 'axiom-native') {
+    throw new Error('names.json candidates.python must be ["axiom-native"]');
   }
   for (const [suffix, wheelTag] of Object.entries(PYTHON_WHEEL_TAGS)) {
     if (!pythonMeta.wheelTags || pythonMeta.wheelTags[suffix] !== wheelTag) {
@@ -511,7 +515,7 @@ function checkVersionConsistency(version) {
   if (!pyVersion || pyVersion[1] !== version) {
     throw new Error(`pyproject version ${pyVersion ? pyVersion[1] : '<missing>'} != ${version}`);
   }
-  if (!/^name\s*=\s*"axiom-agent"/m.test(pyproject)) throw new Error('pyproject name must be axiom-agent');
+  if (!/^name\s*=\s*"axiom-native"/m.test(pyproject)) throw new Error('pyproject name must be axiom-native');
   if (!/^requires-python\s*=\s*">=3\.11"/m.test(pyproject)) throw new Error('pyproject requires-python must be >=3.11');
   if (!/^dependencies\s*=\s*\[\s*\]/m.test(pyproject)) throw new Error('pyproject dependencies must be empty');
   const initPath = path.join(root, 'bindings/axiom-python/src/axiom_agent/__init__.py');

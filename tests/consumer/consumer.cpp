@@ -6,6 +6,10 @@
 #include <cstdlib>
 #include <string>
 
+#ifndef AXIOM_EXPECTED_VERSION
+#define AXIOM_EXPECTED_VERSION ""
+#endif
+
 #define CHECK(cond)                                                              \
     do {                                                                         \
         if (!(cond)) {                                                           \
@@ -16,7 +20,7 @@
 
 int main() {
     CHECK(axiom_abi_version() == 1);
-    CHECK(std::string(axiom_version()) == "1.0.0");
+    CHECK(std::string(axiom_version()) == AXIOM_EXPECTED_VERSION);
     auto rt = axiom::Runtime::create("{}");
     CHECK(rt.is_ok());
     CHECK(rt->provider_register_bridge("{\"id\":\"script\"}").is_ok());

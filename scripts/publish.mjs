@@ -170,8 +170,9 @@ async function main() {
     // PyPI: every platform wheel must be present, and an existing release may only be skipped
     // when each published file's checksum matches ours; partial or differing releases abort.
     const pyDist = names.python.distribution;
+    const wheelPrefix = pyDist.replace(/[-_.]+/g, '_');
     const wheelFiles = Object.values(names.python.wheelTags).map((tag) => {
-      const file = path.join(dist, `${names.python.import}-${v}-py3-none-${tag}.whl`);
+      const file = path.join(dist, `${wheelPrefix}-${v}-py3-none-${tag}.whl`);
       if (!fs.existsSync(file)) fail(`merged dist missing Python wheel ${path.basename(file)}`);
       return file;
     });
