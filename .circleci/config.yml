@@ -215,6 +215,9 @@ jobs:
           name: Stage release artifacts (no publishing)
           command: |
             source "$HOME/.cargo/env"
+            # The cached target/ dir may hold extracted crates with the same version
+            # from an earlier run; cargo package would verify against stale sources.
+            rm -rf target/package
             node scripts/release.mjs --stage
       - run:
           name: Build CMake SDK and raw parity outputs for verification
