@@ -8,15 +8,20 @@ crate version; error codes are add-only.
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-29
+
 ### Added
 
-- Python host binding (`axiom-native`, import `axiom_agent`) over the stable
+- Python host binding (`axiom-native` on PyPI, import `axiom_agent`) over the stable
   C ABI: synchronous `Runtime`/`Session`/`EventStream`, asyncio facades
   (`AsyncRuntime`, `AsyncSession`, `AsyncEventStream`), controlled sessions
   with approval handlers (`ControlledSession` / `AsyncControlledSession`),
   structured log callback, typed wire mirrors, cross-language parity runner,
   CLI examples (`examples/python-cli/`), and platform wheels
   (`win_amd64`, `macosx_11_0_arm64`, `manylinux_2_35_x86_64`).
+- Lockstep version tooling: `scripts/version.mjs --check` / `--bump <semver>` keeps
+  Cargo, npm, Python, and release tag versions synchronized, and a `version-check` CI
+  job rejects drift on every pull request.
 
 ### Fixed
 
@@ -31,6 +36,9 @@ crate version; error codes are add-only.
   close cancels tracked native turns (including active, queued, and in-flight submissions), Node
   close now cancels native turns, Rust/Node `run()` waiters can no longer register after close or
   lose terminal outcomes, and fast Tauri terminals no longer escape `axiom_run` waiters.
+- Python async event streams run polls on a dedicated executor, remain reusable after
+  `asyncio.wait_for` timeouts, prune cancellation bookkeeping, and install tool handlers
+  before native registration.
 
 ## [1.0.0] - 2026-12-25
 
@@ -82,4 +90,6 @@ First complete feature set; staged and verified locally via
 - Release engineering: staging/verify/publish scripts, CI matrix
   (Windows/macOS/Linux, C/C++/Qt/Node/Electron/Tauri smokes).
 
+[Unreleased]: https://github.com/axiom-native/AxIom/compare/1.0.2...HEAD
+[1.0.2]: https://github.com/axiom-native/AxIom/compare/1.0.0...1.0.2
 [1.0.0]: https://github.com/axiom-native/AxIom/compare/0.1.0...1.0.0
