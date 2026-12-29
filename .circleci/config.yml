@@ -129,6 +129,10 @@ jobs:
           keys:
             - v1-macos-qt-6.8.3
       - run:
+          name: Lockstep version check
+          command: |
+            node scripts/version.mjs --check
+      - run:
           name: Format and lint
           command: |
             source "$HOME/.cargo/env"
@@ -215,6 +219,7 @@ jobs:
           name: Stage release artifacts (no publishing)
           command: |
             source "$HOME/.cargo/env"
+            node scripts/version.mjs --check
             node scripts/release.mjs --stage
       - run:
           name: Build CMake SDK and raw parity outputs for verification

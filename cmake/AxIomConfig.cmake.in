@@ -1,6 +1,7 @@
 @PACKAGE_INIT@
 
 get_filename_component(_axiom_prefix "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+set(AxIom_VERSION "@AXIOM_VERSION@")
 set(_axiom_include "${_axiom_prefix}/include")
 set(_axiom_lib "${_axiom_prefix}/lib")
 set(_axiom_bin "${_axiom_prefix}/bin")
