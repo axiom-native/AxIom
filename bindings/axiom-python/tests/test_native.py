@@ -25,7 +25,7 @@ from helpers import ensure_native_library_env
 class FakeCDLL:
     """Minimal CDLL stand-in for loader and ownership tests."""
 
-    def __init__(self, *, abi: int = 1, version: bytes = b"1.0.0", **callables: object) -> None:
+    def __init__(self, *, abi: int = 1, version: bytes = b"1.0.1", **callables: object) -> None:
         self._name = "fake.dll"
         self._callables: dict[str, object] = {
             "axiom_abi_version": lambda: abi,
@@ -365,7 +365,7 @@ class LoaderTestCase(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             present = (Path(tmp) / "axiom.dll").resolve()
             present.write_bytes(b"x")
-            fake = FakeCDLL(abi=2, version=b"1.0.0")
+            fake = FakeCDLL(abi=2, version=b"1.0.1")
             with (
                 mock.patch.dict(os.environ, {"AXIOM_LIBRARY_PATH": str(present)}),
                 mock.patch.object(native, "_load_cdll", return_value=fake),
@@ -389,7 +389,7 @@ class LoaderTestCase(unittest.TestCase):
                 native.load_library()
         err = ctx.exception
         self.assertEqual(err.code, "invalid_state")
-        self.assertIn("expected 1.0.0", err.message)
+        self.assertIn("expected 1.0.1", err.message)
         self.assertIn("got 9.9.9", err.message)
 
     def test_library_cached_after_first_load(self) -> None:

@@ -1,6 +1,6 @@
 {
   "name": "@axiom-native/agent",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "AxIom embedded agent runtime bindings for Node.js and Electron",
   "license": "Apache-2.0",
   "main": "dist/index.js",

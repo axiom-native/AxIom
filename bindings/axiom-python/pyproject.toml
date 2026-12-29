@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "axiom-native"
-version = "1.0.0"
+version = "1.0.1"
 description = "AxIom Python host binding over the stable C ABI"
 readme = "README.md"
 requires-python = ">=3.11"
