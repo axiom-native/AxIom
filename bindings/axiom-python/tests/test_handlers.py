@@ -502,7 +502,24 @@ class SyncHandlerTestCase(unittest.TestCase):
         self.assertTrue(started.wait(5.0))
         self.assertEqual(len(invocation_holder), 1)
         invocation_id = invocation_holder[0]
-        session.cancel_invocation(invocation_id)
+        order: list[str] = []
+
+        def record_cancel(*_args: Any) -> None:
+            order.append("listener")
+
+        rt._core.add_cancel_listener(record_cancel)
+        self.addCleanup(rt._core.remove_cancel_listener, record_cancel)
+        original_cancel = native.cancel_invocation
+
+        def spy_cancel(*args: Any) -> Any:
+            order.append("native")
+            return original_cancel(*args)
+
+        with mock.patch.object(
+            native, "cancel_invocation", side_effect=spy_cancel
+        ):
+            session.cancel_invocation(invocation_id)
+        self.assertEqual(order, ["native", "listener"])
         self.assertTrue(cancelled_seen.wait(5.0))
         self.assertTrue(terminal.wait(5.0))
         time.sleep(0.1)

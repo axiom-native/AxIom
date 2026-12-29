@@ -219,9 +219,6 @@ class _RuntimeCore:
                 self._cancelled_turns.add((sid, tid))
             scope = self._descendants_locked(sid)
             listeners = list(self._cancel_listeners)
-        self._notify_cancel_listeners(
-            listeners, sid, scope, tid, 0, False
-        )
         try:
             with self._active_call(permit) as ptr:
                 native.cancel_turn(self._lib, ptr, sid, tid)
@@ -229,6 +226,11 @@ class _RuntimeCore:
             with self._cancel_cond:
                 self._cancelled_turns.discard((sid, tid))
             raise
+        # Cancel natively before waking handlers: otherwise a handler can return
+        # and submit a success result before the runtime records the cancellation.
+        self._notify_cancel_listeners(
+            listeners, sid, scope, tid, 0, False
+        )
 
     def cancel_invocation(
         self,
@@ -244,9 +246,6 @@ class _RuntimeCore:
             if tracked:
                 self._cancelled_invocations[iid] = sid
             listeners = list(self._cancel_listeners)
-        self._notify_cancel_listeners(
-            listeners, sid, {sid}, 0, iid, False
-        )
         try:
             with self._active_call(permit) as ptr:
                 native.cancel_invocation(self._lib, ptr, sid, iid)
@@ -254,6 +253,11 @@ class _RuntimeCore:
             with self._cancel_cond:
                 self._cancelled_invocations.pop(iid, None)
             raise
+        # Cancel natively before waking handlers: otherwise a handler can return
+        # and submit a success result before the runtime records the cancellation.
+        self._notify_cancel_listeners(
+            listeners, sid, {sid}, 0, iid, False
+        )
 
     def _descendants_locked(self, session_id: int) -> set[int]:
         scope = {session_id}
