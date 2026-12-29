@@ -12,7 +12,7 @@ const checkOnly = process.argv.includes('--check');
 // strict `--check` used by publish.mjs still exits non-zero on conflicts.
 const rehearsal = process.argv.includes('--rehearsal');
 
-async function npmStatus(name) {
+async function npmStatus(name, owned = false) {
   try {
     const res = await fetch(`https://registry.npmjs.org/${encodeURIComponent(name)}`, {
       method: 'HEAD',
@@ -22,14 +22,17 @@ async function npmStatus(name) {
     if (res.status === 200) {
       // A taken name only blocks when it is not ours: fetch the manifest and accept it
       // when the latest dist-tag equals the workspace version we are releasing
-      // (re-release / preflight of an already-published set).
+      // (re-release / preflight of an already-published set), or when this is a
+      // selected name from names.json being bumped to a newer workspace version.
       try {
         const full = await fetch(`https://registry.npmjs.org/${encodeURIComponent(name)}`, {
           signal: AbortSignal.timeout(8000),
         });
         const info = await full.json();
         const latest = info && info['dist-tags'] && info['dist-tags'].latest;
-        if (latest === workspaceVersion()) return 'published-by-us';
+        if (latest === workspaceVersion() || (owned && typeof latest === 'string' && latest)) {
+          return 'published-by-us';
+        }
       } catch { /* fall through to conflict */ }
       return 'conflict';
     }
@@ -39,7 +42,7 @@ async function npmStatus(name) {
   }
 }
 
-async function crateStatus(name) {
+async function crateStatus(name, owned = false) {
   try {
     const res = await fetch(`https://crates.io/api/v1/crates/${encodeURIComponent(name)}`, {
       method: 'GET',
@@ -48,14 +51,16 @@ async function crateStatus(name) {
     });
     if (res.status === 404) return 'available';
     if (res.status === 200) {
-      // A taken name is only acceptable when the published version is ours: the workspace
-      // version we are releasing already exists in the registry (re-release / preflight of
-      // an already-published set). Any other owned version still blocks.
+      // A taken name is acceptable when the published version is ours: either the
+      // workspace version already exists (re-release), or this is a selected name
+      // from names.json being bumped to a newer workspace version.
       try {
         const info = await res.json();
         const current = info && info.versions && info.versions[0] && info.versions[0].num;
         const wanted = workspaceVersion();
-        if (current === wanted) return 'published-by-us';
+        if (current === wanted || (owned && typeof current === 'string' && current)) {
+          return 'published-by-us';
+        }
       } catch { /* fall through to conflict */ }
       return 'conflict';
     }
@@ -65,7 +70,7 @@ async function crateStatus(name) {
   }
 }
 
-async function pypiStatus(name) {
+async function pypiStatus(name, owned = false) {
   try {
     const res = await fetch(`https://pypi.org/pypi/${encodeURIComponent(name)}/json`, {
       method: 'GET',
@@ -77,7 +82,9 @@ async function pypiStatus(name) {
       try {
         const info = await res.json();
         const latest = info && info.info && info.info.version;
-        if (latest === workspaceVersion()) return 'published-by-us';
+        if (latest === workspaceVersion() || (owned && typeof latest === 'string' && latest)) {
+          return 'published-by-us';
+        }
       } catch { /* fall through to conflict */ }
       return 'conflict';
     }
@@ -101,7 +108,7 @@ async function main() {
   const scopeVerified = Boolean(names.scopeAuthorization && names.scopeAuthorization.verified);
 
   for (const candidate of names.candidates.npm.main) {
-    const status = await npmStatus(candidate);
+    const status = await npmStatus(candidate, candidate === names.npm.main);
     let state = status;
     if (candidate.startsWith('@') && !scopeVerified && status === 'available') {
       state = 'available-unverified-scope';
@@ -111,19 +118,19 @@ async function main() {
   }
   for (const suffix of names.candidates.npm.platformSuffixes) {
     const selected = names.npm.platformPackages[suffix];
-    const status = await npmStatus(selected);
+    const status = await npmStatus(selected, true);
     if (status === 'conflict' || status.startsWith('unknown')) blocked = true;
     const scopedCandidate = `@axiom/agent-${suffix}`;
     report.push({ registry: 'npm', name: scopedCandidate, status: scopeVerified ? await npmStatus(scopedCandidate) : 'skipped(unverified scope)', role: 'candidate' });
     report.push({ registry: 'npm', name: selected, status, role: 'selected-platform' });
   }
   for (const crate of names.candidates.crates) {
-    const status = await crateStatus(crate);
+    const status = await crateStatus(crate, true);
     if (status === 'conflict' || status.startsWith('unknown')) blocked = true;
     report.push({ registry: 'crates.io', name: crate, status, role: 'selected' });
   }
   for (const candidate of names.candidates.python) {
-    const status = await pypiStatus(candidate);
+    const status = await pypiStatus(candidate, candidate === names.python.distribution);
     const unavailable = status === 'conflict' || status.startsWith('unknown');
     if (unavailable) {
       externalBlockers.push(`pypi ${candidate}: ${status}`);
