@@ -10,7 +10,7 @@ crate version; error codes are add-only.
 
 ### Added
 
-- Python host binding (`axiom-agent`, import `axiom_agent`) over the stable
+- Python host binding (`axiom-native`, import `axiom_agent`) over the stable
   C ABI: synchronous `Runtime`/`Session`/`EventStream`, asyncio facades
   (`AsyncRuntime`, `AsyncSession`, `AsyncEventStream`), controlled sessions
   with approval handlers (`ControlledSession` / `AsyncControlledSession`),

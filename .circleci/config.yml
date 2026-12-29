@@ -76,7 +76,7 @@ commands:
             rm -rf build/python-wheel-venv
             "$AXIOM_PYTHON" -m venv build/python-wheel-venv
             VENV_PY="$PWD/build/python-wheel-venv/bin/python"
-            "$VENV_PY" -m pip install --no-index --find-links bindings/axiom-python/dist axiom-agent
+            "$VENV_PY" -m pip install --no-index --find-links bindings/axiom-python/dist axiom-native
             unset PYTHONPATH AXIOM_LIBRARY_PATH
             "$VENV_PY" -c 'import sys; from pathlib import Path; import axiom_agent; import axiom_agent._native as native; root=Path(sys.prefix).resolve(); assert Path(axiom_agent.__file__).resolve().is_relative_to(root); assert Path(native.load_library()._name).resolve().is_relative_to(root)'
             SMOKE_DIR="$(mktemp -d)"

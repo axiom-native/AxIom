@@ -75,7 +75,7 @@ jobs:
           python bindings/axiom-python/scripts/build_wheel.py
           python -m venv build/python-wheel-venv
           if [ "$RUNNER_OS" = "Windows" ]; then VENV_PY="$PWD/build/python-wheel-venv/Scripts/python.exe"; else VENV_PY="$PWD/build/python-wheel-venv/bin/python"; fi
-          "$VENV_PY" -m pip install --no-index --find-links bindings/axiom-python/dist axiom-agent
+          "$VENV_PY" -m pip install --no-index --find-links bindings/axiom-python/dist axiom-native
           unset PYTHONPATH AXIOM_LIBRARY_PATH
           "$VENV_PY" -c 'import sys; from pathlib import Path; import axiom_agent; import axiom_agent._native as native; root=Path(sys.prefix).resolve(); assert Path(axiom_agent.__file__).resolve().is_relative_to(root); assert Path(native.load_library()._name).resolve().is_relative_to(root)'
           SMOKE_DIR="$(mktemp -d)"

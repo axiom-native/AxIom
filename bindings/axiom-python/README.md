@@ -1,7 +1,7 @@
-# axiom-agent
+# axiom-native
 
 Python host binding for the AxIom embedded agent runtime over the stable C ABI v1 (ctypes; JSON wire
-schema v2). Distribution `axiom-agent`, import `axiom_agent`, Python >= 3.11. Supported wheels:
+schema v2). Distribution `axiom-native`, import `axiom_agent`, Python >= 3.11. Supported wheels:
 `win_amd64`, `macosx_11_0_arm64`, and `manylinux_2_35_x86_64`.
 
 - The native library is bundled at `axiom_agent/_lib`, and the wheel matches the package version:
@@ -14,13 +14,15 @@ schema v2). Distribution `axiom-agent`, import `axiom_agent`, Python >= 3.11. Su
 
 ## Install
 
-Each GitHub Release attaches the platform wheels named
-`axiom_agent-<version>-py3-none-<platform>.whl`. The wheel bundles the native library, so there is no
-separate runtime dependency:
+Install from PyPI (the wheel bundles the native library, so there is no separate runtime
+dependency):
 
 ```sh
-pip install axiom_agent-<version>-py3-none-<platform>.whl
+pip install axiom-native
 ```
+
+Each GitHub Release also attaches the platform wheels named
+`axiom_native-<version>-py3-none-<platform>.whl`; install one directly with `pip install <wheel>`.
 
 ## Sync quickstart
 

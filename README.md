@@ -94,7 +94,7 @@ Vulnerability reporting: [SECURITY.md](SECURITY.md).
 |---|---|---|
 | Rust | `axiom_runtime::Runtime` | Native Rust services, custom agents, and CLI tools |
 | Node / TypeScript | `AgentRuntime`, `Session`, async event iterators (`@axiom-native/agent`) | Node services, CLI tools, and sandboxed Electron apps |
-| Python | `Runtime`, `AsyncRuntime`, controlled sessions (`axiom-agent`) | Python services, scripts, and CLI tools |
+| Python | `Runtime`, `AsyncRuntime`, controlled sessions (`axiom-native`) | Python services, scripts, and CLI tools |
 | C++17 | `axiom::Runtime`, `axiom::Session`, `axiom::EventStream` | Native C++ hosts, CMake projects, and headless processes |
 | C ABI | `libaxiom` + `include/axiom/axiom.h` | C and other language runtimes via FFI |
 | Qt6 kit | `AxiomClient` with queued signals and thread-pool tool execution | Qt desktop applications |
@@ -131,12 +131,13 @@ npm install @axiom-native/agent
 See [Node bindings README](bindings/axiom-napi/README.md) for the platform
 package layout and the Electron sandbox rules.
 
-Python hosts install the platform wheel attached to each GitHub Release
-(the wheel bundles the native library; Python >= 3.11):
+Python hosts install the binding from PyPI (the wheel bundles the native library; Python >= 3.11):
 
 ```sh
-pip install axiom_agent-<version>-py3-none-<platform>.whl
+pip install axiom-native
 ```
+
+Platform wheels are also attached to each GitHub Release (`axiom_native-<version>-py3-none-<platform>.whl`).
 
 See [Python binding README](bindings/axiom-python/README.md) for the sync and
 asyncio APIs.
