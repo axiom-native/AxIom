@@ -289,9 +289,10 @@ function validatePythonWheel(wheelPath, version, platformSuffix, names, record) 
   }
   const licenseEntries = files.filter((file) => /(^|\/)LICENSE$/.test(file));
   if (licenseEntries.length === 0) errors.push(`${base}: missing LICENSE`);
-  const rootLicense = fs.readFileSync(path.join(root, 'LICENSE'));
+  const rootLicense = fs.readFileSync(path.join(root, 'LICENSE')).toString('utf8').replace(/\r\n/g, '\n');
   for (const license of licenseEntries) {
-    if (!entries.get(license).equals(rootLicense)) errors.push(`${base}: ${license} differs from root LICENSE`);
+    const entryLicense = entries.get(license).toString('utf8').replace(/\r\n/g, '\n');
+    if (entryLicense !== rootLicense) errors.push(`${base}: ${license} differs from root LICENSE`);
   }
   for (const file of files) {
     if (file.split('/').includes('..') || file.startsWith('/')) {
