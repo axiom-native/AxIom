@@ -36,6 +36,11 @@ def _pyproject_version() -> str:
     return str(data["project"]["version"])
 
 
+def _wheel_prefix() -> str:
+    data = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
+    return re.sub(r"[-_.]+", "_", str(data["project"]["name"]))
+
+
 def _package_version() -> str:
     text = (BINDING_DIR / "src" / "axiom_agent" / "__init__.py").read_text(encoding="utf-8")
     match = re.search(r'^__version__\s*=\s*"([^"]+)"', text, re.MULTILINE)
@@ -44,14 +49,14 @@ def _package_version() -> str:
     return match.group(1)
 
 
-def _platform_target(version: str) -> tuple[str, str, Path]:
+def _platform_target(version: str, wheel_prefix: str) -> tuple[str, str, Path]:
     machine = platform.machine().lower()
     if sys.platform == "win32":
         if machine not in ("amd64", "x86_64"):
             raise RuntimeError(f"unsupported Windows architecture for wheels: {machine}")
         return (
             "win_amd64",
-            f"axiom_agent-{version}-py3-none-win_amd64.whl",
+            f"{wheel_prefix}-{version}-py3-none-win_amd64.whl",
             REPO_ROOT / "target" / "release" / "axiom.dll",
         )
     if sys.platform == "darwin":
@@ -59,7 +64,7 @@ def _platform_target(version: str) -> tuple[str, str, Path]:
             raise RuntimeError(f"unsupported macOS architecture for wheels: {machine}")
         return (
             "macosx_11_0_arm64",
-            f"axiom_agent-{version}-py3-none-macosx_11_0_arm64.whl",
+            f"{wheel_prefix}-{version}-py3-none-macosx_11_0_arm64.whl",
             REPO_ROOT / "target" / "release" / "libaxiom.dylib",
         )
     if sys.platform.startswith("linux"):
@@ -67,7 +72,7 @@ def _platform_target(version: str) -> tuple[str, str, Path]:
             raise RuntimeError(f"unsupported Linux architecture for wheels: {machine}")
         return (
             "manylinux_2_35_x86_64",
-            f"axiom_agent-{version}-py3-none-manylinux_2_35_x86_64.whl",
+            f"{wheel_prefix}-{version}-py3-none-manylinux_2_35_x86_64.whl",
             REPO_ROOT / "target" / "release" / "libaxiom.so",
         )
     raise RuntimeError(f"unsupported platform for AxIom Python wheels: {sys.platform}")
@@ -88,7 +93,7 @@ def main() -> int:
     if not LICENSE.is_file() or LICENSE.read_bytes() != (REPO_ROOT / "LICENSE").read_bytes():
         raise RuntimeError("bindings/axiom-python/LICENSE must match the root LICENSE")
 
-    wheel_tag, wheel_name, native_file = _platform_target(version)
+    wheel_tag, wheel_name, native_file = _platform_target(version, _wheel_prefix())
     dist_dir = BINDING_DIR / "dist"
     shutil.rmtree(dist_dir, ignore_errors=True)
 
